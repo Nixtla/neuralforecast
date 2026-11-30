@@ -2960,7 +2960,7 @@ class TukeyLoss(BasePointLoss):
 
     Args:
         c (float, optional): Specifies the Tukey loss' threshold on which residuals are no longer considered. Defaults to 4.685.
-        normalize (bool, optional): Whether to divide residuals by the target standard deviation over the horizon, separately for each window and series, when that deviation exceeds 1. Residuals are never scaled up, so a single-step horizon or a constant target leaves them unscaled. Defaults to True.
+        normalize (bool, optional): Whether to divide residuals by the standard deviation of `y_insample`, separately for each window and series, so that `c` is measured in standard deviations of the input window. A constant input window leaves the residuals unscaled. Requires `y_insample`. Defaults to True.
 
     References:
         - [Beaton, A. E., and Tukey, J. W. (1974). "The Fitting of Power Series, Meaning Polynomials, Illustrated on Band-Spectroscopic Data."](https://www.jstor.org/stable/1267936)
@@ -2989,12 +2989,6 @@ class TukeyLoss(BasePointLoss):
 
         return y_hat
 
-    def masked_mean(self, x, mask, dim):
-        x_nan = x.masked_fill(mask == 0, float("nan"))
-        x_mean = x_nan.nanmean(dim=dim, keepdim=True)
-        x_mean = torch.nan_to_num(x_mean, nan=0.0)
-        return x_mean
-
     def __call__(
         self,
         y: torch.Tensor,
@@ -3006,6 +3000,7 @@ class TukeyLoss(BasePointLoss):
         Args:
             y (torch.Tensor): Actual values.
             y_hat (torch.Tensor): Predicted values.
+            y_insample (Union[torch.Tensor, None], optional): Input window values, used to normalize the residuals. Required when `normalize=True`. Defaults to None.
             mask (Union[torch.Tensor, None], optional): Specifies date stamps per serie to consider in loss. Defaults to None.
 
         Returns:
@@ -3015,20 +3010,24 @@ class TukeyLoss(BasePointLoss):
             mask = torch.ones_like(y_hat)
 
         # Evaluate in at least float32 and return the input precision. In half
-        # precision the horizon statistics and the weighted sum overflow, and the
+        # precision the input-window statistics and the weighted sum overflow, and the
         # polynomial's gradient cancels to the wrong size or sign just inside c.
         dtype = torch.result_type(y, y_hat)
         compute_dtype = torch.promote_types(dtype, torch.float32)
         y, y_hat, mask = (x.to(compute_dtype) for x in (y, y_hat, mask))
 
-        # We normalize the Tukey loss, to satisfy 4.685 normal outlier bounds.
-        # Only scale residuals down: a single-step or flat horizon has no spread,
-        # and dividing by it would push every residual past c and zero the gradient.
+        # Measure residuals in input-window standard deviations, so c = 4.685 gives
+        # the usual normal outlier bound whatever the units and the horizon length.
         if self.normalize:
-            y_mean = self.masked_mean(x=y, mask=mask, dim=1)
-            y_std = torch.sqrt(
-                self.masked_mean(x=(y - y_mean) ** 2, mask=mask, dim=1)
-            ).clamp(min=1.0)
+            if y_insample is None:
+                raise ValueError(
+                    "TukeyLoss(normalize=True) needs `y_insample` to scale the "
+                    "residuals. Pass it, or use `normalize=False`."
+                )
+            y_insample = y_insample.to(compute_dtype)
+            deviation = y_insample - y_insample.nanmean(dim=1, keepdim=True)
+            y_std = deviation.square().nanmean(dim=1, keepdim=True).sqrt()
+            y_std = torch.where(y_std > 0, y_std, 1.0)
         else:
             y_std = 1.0
         delta_y = torch.abs(torch.where(mask != 0, y - y_hat, 0.0)) / y_std
