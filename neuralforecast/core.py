@@ -83,6 +83,7 @@ from neuralforecast.utils import (
     DEFAULT_QUANTILE_GRID,
     PredictionIntervals,
     VALID_SIMULATION_METHODS,
+    _format_level,
     get_prediction_interval_method,
     level_to_quantiles,
     quantiles_to_level,
@@ -3286,9 +3287,6 @@ class NeuralForecast:
             return f"{model_name}_ql{quantile}"
         if quantile == 0.5:
             return f"{model_name}-median"
-        # Levels can be floats, so only round off the noise from the conversion,
-        # which reaches about 1e-5 when the level is a float32.
-        level = round(float(100 - 200 * min(quantile, 1 - quantile)), 4)
-        level = int(level) if level == int(level) else level
+        level = _format_level(100 - 200 * min(quantile, 1 - quantile))
         side = "lo" if quantile < 0.5 else "hi"
         return f"{model_name}-{side}-{level}"
