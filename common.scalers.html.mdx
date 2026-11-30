@@ -111,7 +111,7 @@ to the standard scaler. The scaled features are obtained as:
 Name | Type | Description | Default
 ---- | ---- | ----------- | -------
 `x` | <code>[Tensor](#torch.Tensor)</code> | Input tensor. | *required*
-`mask` | <code>[Tensor](#torch.Tensor)</code> | Tensor bool, same dimension as `x`, indicates where `x` is valid and False where `x` should be masked. Mask should not be all False in any column of dimension dim to avoid NaNs from zero division. | *required*
+`mask` | <code>[Tensor](#torch.Tensor)</code> | Tensor bool, same dimension as `x`, indicates where `x` is valid and False where `x` should be masked. NaN values are ignored. A column of dimension dim with no valid values falls back to x_min = 0 and x_range = 1. | *required*
 `eps` | <code>[float](#float)</code> | Small value to avoid division by zero. Defaults to 1e-6. | <code>1e-06</code>
 `dim` | <code>[int](#int)</code> | Dimension over to compute min and max. Defaults to -1. | <code>-1</code>
 
@@ -143,7 +143,7 @@ The scaled features are obtained as:
 Name | Type | Description | Default
 ---- | ---- | ----------- | -------
 `x` | <code>[Tensor](#torch.Tensor)</code> | Input tensor. | *required*
-`mask` | <code>[Tensor](#torch.Tensor)</code> | Tensor bool, same dimension as `x`, indicates where `x` is valid and False where `x` should be masked. Mask should not be all False in any column of dimension dim to avoid NaNs from zero division. | *required*
+`mask` | <code>[Tensor](#torch.Tensor)</code> | Tensor bool, same dimension as `x`, indicates where `x` is valid and False where `x` should be masked. NaN values are ignored. A column of dimension dim with no valid values falls back to x_min = 0 and x_range = 1. | *required*
 `eps` | <code>[float](#float)</code> | Small value to avoid division by zero. Defaults to 1e-6. | <code>1e-06</code>
 `dim` | <code>[int](#int)</code> | Dimension over to compute min and max. Defaults to -1. | <code>-1</code>
 
