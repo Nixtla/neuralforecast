@@ -83,6 +83,7 @@ from neuralforecast.utils import (
     DEFAULT_QUANTILE_GRID,
     PredictionIntervals,
     VALID_SIMULATION_METHODS,
+    _format_level,
     get_prediction_interval_method,
     level_to_quantiles,
     quantiles_to_level,
@@ -3283,14 +3284,9 @@ class NeuralForecast:
     @staticmethod
     def _get_column_name(model_name, quantile, has_level) -> str:
         if not has_level:
-            col_name = f"{model_name}_ql{quantile}"
-        elif quantile < 0.5:
-            level_lo = int(round(100 - 200 * quantile))
-            col_name = f"{model_name}-lo-{level_lo}"
-        elif quantile > 0.5:
-            level_hi = int(round(100 - 200 * (1 - quantile)))
-            col_name = f"{model_name}-hi-{level_hi}"
-        else:
-            col_name = f"{model_name}-median"
-
-        return col_name
+            return f"{model_name}_ql{quantile}"
+        if quantile == 0.5:
+            return f"{model_name}-median"
+        level = _format_level(100 - 200 * min(quantile, 1 - quantile))
+        side = "lo" if quantile < 0.5 else "hi"
+        return f"{model_name}-{side}-{level}"

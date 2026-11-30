@@ -59,6 +59,15 @@ def test_identity_scaler_forecasts_are_not_constant():
     assert nf.predict()["MLP"].std() > 0.5 * df["y"].std()
 
 
+@pytest.mark.parametrize("rho", [1.2, 1.5, 1.8])
+def test_variance_matches_the_sampler(rho):
+    torch.manual_seed(0)
+    dist = Tweedie(log_mu=torch.log(torch.tensor([0.5, 2.0, 10.0])), rho=rho)
+    samples = dist.sample((200_000,))
+    torch.testing.assert_close(samples.var(0), dist.variance, rtol=0.05, atol=0)
+    torch.testing.assert_close(dist.stddev, dist.variance.sqrt())
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 @pytest.mark.parametrize("sample_shape", [(), (4,), (2, 3)])
 def test_zero_poisson_counts_produce_exact_zero(dtype, sample_shape):

@@ -60,6 +60,7 @@ from neuralforecast.losses.pytorch import (
     NBMM,
     PMM,
     DistributionLoss,
+    IQLoss,
     MQLoss,
     sCRPS,
 )
@@ -1943,7 +1944,7 @@ def test_neural_forecast_pandas_polars_compatibility(setup_airplane_data, setup_
 
     AirPassengersStatic = pd.DataFrame(
         {
-            "unique_id": ["H196", "H256"],
+            "unique_id": ["Airline1", "Airline2"],
             "airline1": [0, 1],
             "airline2": [1, 0],
         }
@@ -1981,6 +1982,29 @@ def test_neural_forecast_pandas_polars_compatibility(setup_airplane_data, setup_
     assert_equal_dfs(preds, preds_pl)
     assert_equal_dfs(insample_preds, insample_preds_pl)
     assert_equal_dfs(cv_res, cv_res_pl)
+
+
+def test_predict_with_full_static_df_on_a_subset_of_series():
+    # Extra series in static_df must not shift the static rows of the others.
+    model = MLP(
+        h=12,
+        input_size=24,
+        stat_exog_list=["airline1"],
+        max_steps=2,
+        enable_progress_bar=False,
+        logger=False,
+    )
+    nf = NeuralForecast(models=[model], freq="ME")
+    nf.fit(df=AirPassengersPanel, static_df=AirPassengersStatic)
+    subset = AirPassengersPanel[AirPassengersPanel["unique_id"] == "Airline2"]
+
+    with_all_rows = nf.predict(df=subset, static_df=AirPassengersStatic)
+    with_own_row = nf.predict(
+        df=subset,
+        static_df=AirPassengersStatic[AirPassengersStatic["unique_id"] == "Airline2"],
+    )
+
+    pd.testing.assert_frame_equal(with_all_rows, with_own_row)
 
 
 def test_predict_insample_step_size_polars(setup_airplane_data_polars):
@@ -2499,6 +2523,85 @@ def test_neuralforecast_quantile_level_prediction(setup_airplane_data, model):
     # Should have level columns for conformal predictions
     level_cols = [col for col in preds_level.columns if "-lo-" in col or "-hi-" in col]
     assert len(level_cols) > 0
+
+
+LEVEL_LOSSES = {
+    "normal": lambda: DistributionLoss("Normal"),
+    "gmm": lambda: GMM(n_components=2),
+    "iqloss": lambda: IQLoss(),
+}
+
+
+@pytest.mark.parametrize("loss", list(LEVEL_LOSSES), ids=list(LEVEL_LOSSES))
+@pytest.mark.parametrize(
+    "level,expected",
+    [
+        ([80, 90], ["lo-90", "lo-80", "hi-80", "hi-90"]),
+        ([95.0], ["lo-95", "hi-95"]),
+        ([80, 80.0], ["lo-80", "hi-80"]),
+        ([97.5], ["lo-97.5", "hi-97.5"]),
+        ([80.5, 80.2], ["lo-80.5", "lo-80.2", "hi-80.2", "hi-80.5"]),
+        ([99.9], ["lo-99.9", "hi-99.9"]),
+        ([np.float32(95)], ["lo-95", "hi-95"]),
+        ([np.float32(99.9)], ["lo-99.9", "hi-99.9"]),
+    ],
+)
+def test_predict_level_column_names(setup_airplane_data, loss, level, expected):
+    """Column names keep the requested level, including non-integer levels."""
+    AirPassengersPanel_train, _ = setup_airplane_data
+    model = NHITS(h=12, input_size=24, max_steps=1, loss=LEVEL_LOSSES[loss]())
+    nf = NeuralForecast(models=[model], freq="ME")
+    nf.fit(AirPassengersPanel_train[["unique_id", "ds", "y"]])
+
+    preds = nf.predict(level=level)
+
+    interval_cols = [c for c in preds.columns if "-lo-" in c or "-hi-" in c]
+    assert interval_cols == [f"NHITS-{name}" for name in expected]
+
+
+def test_insample_and_cross_validation_keep_non_integer_levels(setup_airplane_data):
+    AirPassengersPanel_train, _ = setup_airplane_data
+    df = AirPassengersPanel_train[["unique_id", "ds", "y"]]
+    model = NHITS(h=12, input_size=24, max_steps=1, loss=DistributionLoss("Normal"))
+    nf = NeuralForecast(models=[model], freq="ME")
+    expected = ["NHITS-lo-80.5", "NHITS-hi-80.5"]
+
+    cv = nf.cross_validation(df=df, n_windows=1, refit=True, level=[80.5])
+    insample = nf.predict_insample(level=[80.5])
+
+    assert [c for c in cv.columns if "-lo-" in c or "-hi-" in c] == expected
+    assert [c for c in insample.columns if "-lo-" in c or "-hi-" in c] == expected
+
+
+@pytest.mark.parametrize("level", [[95.0], [80.5]])
+def test_level_column_names_match_across_paths(setup_airplane_data, level):
+    """A level gets the same column name from predict, the loss and conformal."""
+    AirPassengersPanel_train, _ = setup_airplane_data
+    df = AirPassengersPanel_train[["unique_id", "ds", "y"]]
+    kwargs = dict(h=12, input_size=24, max_steps=1)
+
+    def interval_cols(preds):
+        return [c.split("-", 1)[1] for c in preds.columns if "-lo-" in c or "-hi-" in c]
+
+    nf = NeuralForecast(
+        models=[NHITS(loss=DistributionLoss("Normal"), **kwargs)], freq="ME"
+    )
+    nf.fit(df)
+    from_predict = interval_cols(nf.predict(level=level))
+
+    nf = NeuralForecast(
+        models=[NHITS(loss=DistributionLoss("Normal", level=level), **kwargs)],
+        freq="ME",
+    )
+    nf.fit(df)
+    from_loss = interval_cols(nf.predict())
+
+    nf = NeuralForecast(models=[NHITS(**kwargs)], freq="ME")
+    nf.fit(df, prediction_intervals=PredictionIntervals(n_windows=2))
+    from_conformal = interval_cols(nf.predict(level=level))
+
+    assert from_predict == from_loss == from_conformal
+
 
 @pytest.mark.parametrize("explainer", [ExplainerEnum.IntegratedGradients, ExplainerEnum.InputXGradient])
 @pytest.mark.parametrize("use_polars", [True, False])
