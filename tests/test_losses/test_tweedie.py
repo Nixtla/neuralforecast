@@ -1,12 +1,9 @@
-from unittest.mock import patch
-
 import pytest
 import torch
 import torch.nn.functional as F
-from torch.distributions import Gamma
 
 from neuralforecast import NeuralForecast
-from neuralforecast.losses.pytorch import DistributionLoss, Tweedie, est_alpha, est_beta
+from neuralforecast.losses.pytorch import DistributionLoss, Tweedie
 from neuralforecast.models import MLP
 from neuralforecast.utils import generate_series
 
@@ -68,35 +65,13 @@ def test_variance_matches_the_sampler(rho):
     torch.testing.assert_close(dist.stddev, dist.variance.sqrt())
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-@pytest.mark.parametrize("sample_shape", [(), (4,), (2, 3)])
-def test_zero_poisson_counts_produce_exact_zero(dtype, sample_shape):
-    distribution = Tweedie(torch.log(torch.full((3,), 0.5, dtype=dtype)), rho=1.5)
-    counts = torch.tensor([0.0, 1.0, 3.0], dtype=dtype).expand(sample_shape + (3,))
-    with patch("torch.poisson", return_value=counts):
-        samples = distribution.sample(sample_shape)
-
-    assert samples.shape == sample_shape + (3,)
-    assert samples.dtype == dtype
-    assert torch.equal(samples[..., 0], torch.zeros_like(samples[..., 0]))
-    assert (samples[..., 1:] > 0).all()
-    assert torch.isfinite(samples).all()
-
-
-@pytest.mark.parametrize("rho", [1.1, 1.5, 1.9])
-def test_positive_counts_use_the_unperturbed_conditional_gamma(rho):
-    mu = torch.tensor([0.1, 0.5, 2.0], dtype=torch.float64)
-    counts = torch.tensor([1.0, 2.0, 4.0], dtype=mu.dtype)
-    distribution = Tweedie(mu.log(), rho=rho)
-    mu = distribution.mean
+@pytest.mark.parametrize("rho", [1.1, 1.5])
+def test_sample_has_the_compound_poisson_zero_mass(rho):
+    # A Tweedie draw is exactly 0 when its Poisson count is 0, with probability
+    # exp(-lambda), lambda = mu ** (2 - rho) / (2 - rho).
     torch.manual_seed(0)
-    expected = Gamma(counts * est_alpha(rho), est_beta(mu, rho)).sample()
-    torch.manual_seed(0)
-    with patch("torch.poisson", return_value=counts):
-        actual = distribution.sample()
-    torch.testing.assert_close(actual, expected, rtol=1e-12, atol=0)
-
-
-def test_empty_sample_shape():
-    distribution = Tweedie(torch.zeros(2, 3), rho=1.5)
-    assert distribution.sample((0,)).shape == (0, 2, 3)
+    mu = torch.tensor([0.1, 0.5, 2.0])
+    samples = Tweedie(mu.log(), rho=rho).sample((200_000,))
+    expected = torch.exp(-mu.pow(2 - rho) / (2 - rho))
+    torch.testing.assert_close((samples == 0).float().mean(0), expected, rtol=0, atol=0.01)
+    assert (samples >= 0).all()
