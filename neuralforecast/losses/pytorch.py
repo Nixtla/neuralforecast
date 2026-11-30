@@ -1074,7 +1074,7 @@ class Tweedie(Distribution):
         validate_args (optional): Validation arguments. Defaults to None.
 
     Note:
-        sigma2: Tweedie variance. Currently fixed in 1.
+        sigma2: Tweedie dispersion. Currently fixed at 1.
 
     References:
         - Tweedie, M. C. K. (1984). An index which distinguishes between some important exponential families. Statistics: Applications and New Directions. Proceedings of the Indian Statistical Institute Golden Jubilee International Conference (Eds. J. K. Ghosh and J. Roy), pp. 579-604. Calcutta: Indian Statistical Institute.
@@ -1090,6 +1090,7 @@ class Tweedie(Distribution):
         # support = constraints.real
         self.log_mu = log_mu
         self.rho = rho
+        self.sigma2 = 1
         assert rho > 1 and rho < 2, f"rho={rho} parameter needs to be between (1,2)."
 
         batch_shape = log_mu.size()
@@ -1101,14 +1102,14 @@ class Tweedie(Distribution):
 
     @property
     def variance(self):
-        return torch.ones_line(self.log_mu)  # TODO need to be assigned
+        return self.sigma2 * self.mean.pow(self.rho)
 
     def sample(self, sample_shape=torch.Size()):
         shape = self._extended_shape(sample_shape)
         with torch.no_grad():
             mu = self.mean
             rho = self.rho * torch.ones_like(mu)
-            sigma2 = 1  # TODO
+            sigma2 = self.sigma2
 
             rate = est_lambda(mu, rho) / sigma2  # rate for poisson
             alpha = est_alpha(rho)  # alpha for Gamma distribution
