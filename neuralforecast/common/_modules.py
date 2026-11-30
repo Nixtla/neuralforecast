@@ -71,6 +71,27 @@ def _safe_affine_denominator(weight, eps):
     return torch.where(weight.abs() <= floor, signed_floor, weight)
 
 
+def _untie_activation_weights(module, state_dict, prefix, *args):
+    """Load-time hook giving each activation in `module.layers` its own weights.
+
+    Hidden layers used to share one activation instance, so a PReLU slope was
+    saved once for all of them. The MLP also stored it as `activation.weight`,
+    which is mapped onto every layer, and slopes saved as views of one tensor
+    are copied so loading with `assign=True` doesn't tie them again.
+    """
+    legacy = {}
+    for key in [k for k in state_dict if k.startswith(prefix + "activation.")]:
+        legacy[key[len(prefix + "activation.") :]] = state_dict.pop(key)
+    for i, layer in enumerate(module.layers):
+        if isinstance(layer, nn.Linear):
+            continue
+        for name, _ in layer.named_parameters():
+            key = f"{prefix}layers.{i}.{name}"
+            weight = state_dict.get(key, legacy.get(name))
+            if weight is not None:
+                state_dict[key] = weight.clone()
+
+
 class MLP(nn.Module):  
     """Multi-Layer Perceptron for time series forecasting.
 
@@ -122,20 +143,19 @@ class MLP(nn.Module):
                     f"hidden_size must be positive when num_layers>=2, got {hidden_size}"
                 )
             assert activation in ACTIVATIONS, f"{activation} is not in {ACTIVATIONS}"
-            self.activation = getattr(nn, activation)()
 
             # MultiLayer Perceptron
             # Input layer
             layers = [
                 nn.Linear(in_features=in_features, out_features=hidden_size),
-                self.activation,
+                getattr(nn, activation)(),
                 nn.Dropout(dropout),
             ]
             # Hidden layers
             for i in range(num_layers - 2):
                 layers += [
                     nn.Linear(in_features=hidden_size, out_features=hidden_size),
-                    self.activation,
+                    getattr(nn, activation)(),
                     nn.Dropout(dropout),
                 ]
             # Output layer
@@ -143,6 +163,9 @@ class MLP(nn.Module):
 
             # Store in layers as ModuleList
             self.layers = nn.Sequential(*layers)
+        self._register_load_state_dict_pre_hook(
+            _untie_activation_weights, with_module=True
+        )
 
     def forward(self, x):
         return self.layers(x)

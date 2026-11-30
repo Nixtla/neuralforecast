@@ -24,7 +24,10 @@ from neuralforecast._serialization import (
     save_tensors,
 )
 from neuralforecast.losses.pytorch import MAE, MQLoss, DistributionLoss
-from neuralforecast.models import TCN
+from neuralforecast import NeuralForecast
+from neuralforecast.common._modules import MLP
+from neuralforecast.models import LSTM, NHITS, TCN
+from neuralforecast.utils import AirPassengersDF
 
 polars = pytest.importorskip("polars", reason="polars parity is optional")
 
@@ -340,6 +343,75 @@ def test_load_state_dict_exact_refuses_a_truncated_payload():
 
     with pytest.raises(SerializationError, match="does not match"):
         load_state_dict_exact(TCN(h=2, input_size=4, max_steps=1), tensors, metadata)
+
+
+def _share_prelus(model):
+    """Rebuild the pre-#1700 layout: one PReLU instance for all hidden layers.
+
+    The MLP decoder also kept it as `activation`, so its slope was saved there.
+    """
+    for module in list(model.modules()):
+        layers = getattr(module, "layers", None)
+        if not isinstance(layers, torch.nn.Sequential):
+            continue
+        slots = [i for i, m in enumerate(layers) if isinstance(m, torch.nn.PReLU)]
+        for i in slots[1:]:
+            layers[i] = layers[slots[0]]
+        if isinstance(module, MLP) and slots:
+            module.activation = layers[slots[0]]
+
+
+@pytest.mark.parametrize(
+    "model_cls, kwargs",
+    [
+        (NHITS, {"activation": "PReLU"}),
+        (LSTM, {"decoder_activation": "PReLU", "decoder_layers": 3}),
+    ],
+    ids=["NHITS", "LSTM"],
+)
+@pytest.mark.parametrize("legacy", [False, True], ids=["safetensors", "legacy"])
+def test_checkpoint_with_a_shared_prelu_keeps_its_forecasts(
+    model_cls, kwargs, legacy, tmp_path
+):
+    nf = NeuralForecast(
+        models=[
+            model_cls(
+                h=4,
+                input_size=8,
+                max_steps=1,
+                accelerator="cpu",
+                enable_progress_bar=False,
+                logger=False,
+                **kwargs,
+            )
+        ],
+        freq="ME",
+    )
+    nf.fit(AirPassengersDF)
+    saved = nf.models[0]
+    _share_prelus(saved)
+    with torch.no_grad():
+        for m in saved.modules():
+            if isinstance(m, torch.nn.PReLU):
+                m.weight.fill_(0.7)
+    expected = nf.predict()
+
+    if legacy:
+        path = tmp_path / "model.ckpt"
+        hparams = {k: v for k, v in dict(saved.hparams).items() if k != "callbacks"}
+        torch.save({"hyper_parameters": hparams, "state_dict": saved.state_dict()}, path)
+        loaded = model_cls.load(str(path), allow_pickle=True)
+    else:
+        path = tmp_path / "model.safetensors"
+        saved.save(str(path))
+        loaded = model_cls.load(str(path))
+    loaded.trainer_kwargs.update(accelerator="cpu", devices=1)
+
+    slopes = [m.weight for m in loaded.modules() if isinstance(m, torch.nn.PReLU)]
+    assert len({id(w) for w in slopes}) == len(slopes) > 1
+    assert len({w.data_ptr() for w in slopes}) == len(slopes)
+    nf.models[0] = loaded
+    pd.testing.assert_frame_equal(nf.predict(), expected)
 
 
 def test_complex_dtype_roundtrips():
