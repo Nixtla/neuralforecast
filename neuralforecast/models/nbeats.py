@@ -15,6 +15,7 @@ from numpy.polynomial.legendre import Legendre
 from scipy.interpolate import BSpline
 
 from ..common._base_model import BaseModel
+from ..common._modules import _untie_activation_weights
 from ..losses.pytorch import MAE
 
 
@@ -314,6 +315,9 @@ class NBEATSBlock(nn.Module):
         output_layer = [nn.Linear(in_features=mlp_units[-1][1], out_features=n_theta)]
         layers = hidden_layers + output_layer
         self.layers = nn.Sequential(*layers)
+        self._register_load_state_dict_pre_hook(
+            _untie_activation_weights, with_module=True
+        )
         self.basis = basis
 
     def forward(self, insample_y: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
