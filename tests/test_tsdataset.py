@@ -44,6 +44,42 @@ def test_data_module(setup_data):
         np.testing.assert_array_equal(batch["temporal_cols"], ["y", "available_mask"])
 
 
+@pytest.mark.parametrize(
+    "n_series, train_batches, valid_batches",
+    [(5, [2, 2], [4, 1]), (3, [2], [3])],
+)
+def test_data_module_drop_last_keeps_every_validation_series(
+    n_series, train_batches, valid_batches
+):
+    # `drop_last` is for training batches: validation must still see every series.
+    temporal_df = generate_series(n_series=n_series, n_temporal_features=0)
+    dataset, *_ = TimeSeriesDataset.from_df(df=temporal_df)
+
+    data = TimeSeriesDataModule(
+        dataset=dataset, batch_size=2, valid_batch_size=4, drop_last=True
+    )
+
+    assert [len(b["temporal"]) for b in data.train_dataloader()] == train_batches
+    assert [len(b["temporal"]) for b in data.val_dataloader()] == valid_batches
+
+
+@pytest.mark.parametrize(
+    "kwargs, fit_persistent, predict_persistent",
+    [
+        ({}, False, False),
+        ({"num_workers": 0}, False, False),
+        ({"num_workers": 1}, True, False),
+        ({"num_workers": 1, "persistent_workers": False}, False, False),
+        ({"num_workers": 1, "persistent_workers": True}, True, True),
+    ],
+)
+def test_persistent_workers(setup_dataset, kwargs, fit_persistent, predict_persistent):
+    module = TimeSeriesDataModule(setup_dataset, **kwargs)
+    assert module.train_dataloader().persistent_workers is fit_persistent
+    assert module.val_dataloader().persistent_workers is fit_persistent
+    assert module.predict_dataloader().persistent_workers is predict_persistent
+
+
 def test_static_features(setup_data):
     temporal_df, sorted_temporal_df, unsorted_temporal_df = setup_data
     batch_size = 128
@@ -180,7 +216,6 @@ def test_polars_integration(temporal_df):
     for col in ('unique_id', 'temporal_0', 'temporal_1'):
         temporal_df2[col] = temporal_df2[col].cat.codes
     temporal_pl = polars.from_pandas(temporal_df2).sample(fraction=1.0)
-    static_pl = polars.from_pandas(static_df.assign(unique_id=lambda df: df['unique_id'].astype('int64')))
     dataset_pl, indices_pl, dates_pl, ds_pl = TimeSeriesDataset.from_df(df=temporal_pl, static_df=static_df)
 
     # Compare array-like attributes with .all()
@@ -197,3 +232,209 @@ def test_polars_integration(temporal_df):
     pd.testing.assert_index_equal(dates, pd.Index(dates_pl, name='ds'))
     np.testing.assert_array_equal(ds, ds_pl)
     np.testing.assert_array_equal(dataset.indptr, dataset_pl.indptr)
+
+
+def _static_alignment_frames(id_kind):
+    # Series s0..s11, each with a static value equal to its number. The numeric
+    # category order differs from the alphabetical one (s0, s1, s10, s11, s2, ...).
+    names = [f"s{i}" for i in range(12)]
+    n = 3
+    if id_kind == "int":
+        series_ids, static_ids = list(range(12)), list(range(12))
+    else:
+        series_ids, static_ids = names, names
+    df = pd.DataFrame(
+        {
+            "unique_id": np.repeat(series_ids, n),
+            "ds": np.tile(np.arange(n), 12),
+            "y": 1.0,
+        }
+    )
+    # static_df is shuffled and holds an extra series that is not in df
+    extra = 99 if id_kind == "int" else "extra"
+    static_df = pd.DataFrame(
+        {
+            "unique_id": static_ids[::-1] + [extra],
+            "group": list(np.arange(12, dtype=float)[::-1]) + [-1.0],
+        }
+    )
+    if id_kind == "pandas_categorical":
+        df["unique_id"] = pd.Categorical(df["unique_id"], categories=names)
+    if id_kind == "polars_categorical":
+        df = polars.from_pandas(df).with_columns(
+            polars.col("unique_id").cast(polars.Categorical)
+        )
+        static_df = polars.from_pandas(static_df)
+    return df, static_df
+
+
+@pytest.mark.parametrize(
+    "id_kind", ["str", "int", "pandas_categorical", "polars_categorical"]
+)
+def test_static_features_follow_the_series_in_df(id_kind):
+    df, static_df = _static_alignment_frames(id_kind)
+
+    dataset, uids, *_ = TimeSeriesDataset.from_df(df=df, static_df=static_df)
+
+    expected = [float(str(uid).lstrip("s")) for uid in uids.to_list()]
+    np.testing.assert_array_equal(dataset.static.numpy()[:, 0], expected)
+
+
+@pytest.mark.parametrize(
+    "static_ids, message",
+    [
+        (["b"], r"missing: \['c'\]"),
+        (["a", "b"], r"missing: \['c'\]"),
+        (["b", "c", "c"], r"duplicated: \['c'\]"),
+        (["b", "b"], r"missing: \['c'\]; duplicated: \['b'\]"),
+    ],
+    ids=["short", "wrong", "dup", "dup_for_missing"],
+)
+def test_static_df_must_cover_each_series_once(static_ids, message):
+    df = pd.DataFrame(
+        {
+            "unique_id": ["b", "b", "c", "c"],
+            "ds": [1, 2, 1, 2],
+            "y": [1.0, 2.0, 3.0, 4.0],
+        }
+    )
+    static_df = pd.DataFrame(
+        {"unique_id": static_ids, "group": np.arange(len(static_ids), dtype=float)}
+    )
+
+    with pytest.raises(ValueError, match=message):
+        TimeSeriesDataset.from_df(df=df, static_df=static_df)
+
+
+def test_static_df_ids_must_have_the_type_of_df_ids():
+    df = pd.DataFrame({"unique_id": [1, 1], "ds": [1, 2], "y": [1.0, 2.0]})
+    static_df = pd.DataFrame({"unique_id": ["1"], "group": [1.0]})
+
+    with pytest.raises(ValueError, match="same type"):
+        TimeSeriesDataset.from_df(df=df, static_df=static_df)
+
+
+def test_eq_same_values(setup_data):
+    temporal_df, sorted_temporal_df, unsorted_temporal_df = setup_data
+    dataset, *_ = TimeSeriesDataset.from_df(df=unsorted_temporal_df)
+    replica, *_ = TimeSeriesDataset.from_df(df=sorted_temporal_df)
+
+    assert dataset == dataset
+    assert dataset == replica
+
+
+def test_eq_differing_values(setup_data):
+    temporal_df, *_ = setup_data
+    dataset, *_ = TimeSeriesDataset.from_df(df=temporal_df)
+
+    modified_df = temporal_df.copy()
+    modified_df.loc[modified_df.index[0], "y"] += 1.0
+    modified, *_ = TimeSeriesDataset.from_df(df=modified_df)
+
+    assert dataset != modified
+
+
+def test_eq_static_features(setup_data):
+    temporal_df, *_ = setup_data
+    _, static_df = generate_series(
+        n_series=1000, n_static_features=2, n_temporal_features=0, equal_ends=False
+    )
+    with_static, *_ = TimeSeriesDataset.from_df(df=temporal_df, static_df=static_df)
+    replica, *_ = TimeSeriesDataset.from_df(df=temporal_df, static_df=static_df)
+    without_static, *_ = TimeSeriesDataset.from_df(df=temporal_df)
+
+    assert with_static == replica
+    assert with_static != without_static
+
+
+def test_eq_non_dataset_returns_false(setup_data):
+    temporal_df, *_ = setup_data
+    dataset, *_ = TimeSeriesDataset.from_df(df=temporal_df)
+
+    assert (dataset == "not-a-dataset") is False
+
+
+def _dataset(temporal, indptr, cols=("y",), y_idx=0, static=None, static_cols=None):
+    return TimeSeriesDataset(
+        temporal=temporal,
+        temporal_cols=list(cols),
+        indptr=np.array(indptr),
+        y_idx=y_idx,
+        static=static,
+        static_cols=static_cols,
+    )
+
+
+def test_eq_requires_exact_values():
+    """A near-equal value is a different dataset: equality carries no tolerance."""
+    base = torch.tensor([[112.0], [113.0]])
+    dataset = _dataset(base, [0, 2])
+    nudged = _dataset(torch.tensor([[112.001], [113.0]]), [0, 2])
+
+    assert dataset != nudged
+
+
+def test_eq_treats_a_matching_nan_as_equal():
+    """equal_nan=True is a stated design choice: the same NaN compares equal."""
+    nan = float("nan")
+    left = _dataset(torch.tensor([[1.0], [nan]]), [0, 2])
+    right = _dataset(torch.tensor([[1.0], [nan]]), [0, 2])
+
+    assert left == right
+
+
+def test_eq_compares_the_series_boundaries():
+    """Same flat values split into different series are different datasets."""
+    flat = torch.tensor([[1.0], [2.0], [3.0]])
+    one_series = _dataset(flat, [0, 3])
+    two_series = _dataset(flat.clone(), [0, 1, 3])
+
+    assert one_series != two_series
+
+
+def test_eq_compares_the_column_names():
+    """Same values under a different column name are a different dataset."""
+    values = torch.tensor([[1.0], [2.0]])
+    target = _dataset(values, [0, 2], cols=("y",))
+    renamed = _dataset(values.clone(), [0, 2], cols=("target",))
+
+    assert target != renamed
+
+
+def test_eq_compares_static_values():
+    """The same static columns with different values are a different dataset."""
+    temporal = torch.tensor([[1.0], [2.0]])
+    left = _dataset(temporal, [0, 2], static=torch.tensor([[10.0]]), static_cols=["s"])
+    right = _dataset(
+        temporal.clone(), [0, 2], static=torch.tensor([[11.0]]), static_cols=["s"]
+    )
+
+    assert left != right
+
+
+def test_eq_compares_the_static_column_names():
+    """The same static values under different names are a different dataset."""
+    temporal, static = torch.tensor([[1.0], [2.0]]), torch.tensor([[10.0]])
+    left = _dataset(temporal, [0, 2], static=static, static_cols=["a"])
+    right = _dataset(temporal.clone(), [0, 2], static=static.clone(), static_cols=["b"])
+
+    assert left != right
+
+
+def test_eq_compares_y_idx():
+    """Datasets that differ only in which column is the target are different."""
+    values = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+    assert _dataset(values, [0, 2], cols=("y", "x")) != _dataset(
+        values.clone(), [0, 2], cols=("y", "x"), y_idx=1
+    )
+
+
+def test_eq_allows_static_without_column_names():
+    """static set with static_cols=None compares values and does not raise."""
+    temporal = torch.tensor([[1.0], [2.0]])
+    left = _dataset(temporal, [0, 2], static=torch.tensor([[10.0]]))
+    same = _dataset(temporal.clone(), [0, 2], static=torch.tensor([[10.0]]))
+    other = _dataset(temporal.clone(), [0, 2], static=torch.tensor([[11.0]]))
+
+    assert left == same
+    assert left != other
