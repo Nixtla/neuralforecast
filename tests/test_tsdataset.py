@@ -234,34 +234,83 @@ def test_polars_integration(temporal_df):
     np.testing.assert_array_equal(dataset.indptr, dataset_pl.indptr)
 
 
-@pytest.mark.parametrize("frame", [pd.DataFrame, polars.DataFrame])
-def test_static_features_follow_the_series_in_df(frame):
-    df = frame(
-        {"unique_id": ["b", "b", "c", "c"], "ds": [1, 2, 1, 2], "y": [1.0, 2.0, 3.0, 4.0]}
+def _static_alignment_frames(id_kind):
+    # Series s0..s11, each with a static value equal to its number. The numeric
+    # category order differs from the alphabetical one (s0, s1, s10, s11, s2, ...).
+    names = [f"s{i}" for i in range(12)]
+    n = 3
+    if id_kind == "int":
+        series_ids, static_ids = list(range(12)), list(range(12))
+    else:
+        series_ids, static_ids = names, names
+    df = pd.DataFrame(
+        {
+            "unique_id": np.repeat(series_ids, n),
+            "ds": np.tile(np.arange(n), 12),
+            "y": 1.0,
+        }
     )
-    # Holds an extra series that sorts first, and is itself out of order.
-    static_df = frame({"unique_id": ["c", "a", "b"], "group": [30.0, 10.0, 20.0]})
-
-    dataset, uids, *_ = TimeSeriesDataset.from_df(df=df, static_df=static_df)
-
-    assert uids.to_list() == ["b", "c"]
-    np.testing.assert_array_equal(dataset.static.numpy(), [[20.0], [30.0]])
+    # static_df is shuffled and holds an extra series that is not in df
+    extra = 99 if id_kind == "int" else "extra"
+    static_df = pd.DataFrame(
+        {
+            "unique_id": static_ids[::-1] + [extra],
+            "group": list(np.arange(12, dtype=float)[::-1]) + [-1.0],
+        }
+    )
+    if id_kind == "pandas_categorical":
+        df["unique_id"] = pd.Categorical(df["unique_id"], categories=names)
+    if id_kind == "polars_categorical":
+        df = polars.from_pandas(df).with_columns(
+            polars.col("unique_id").cast(polars.Categorical)
+        )
+        static_df = polars.from_pandas(static_df)
+    return df, static_df
 
 
 @pytest.mark.parametrize(
-    "static_ids",
-    [["b"], ["a", "b"], ["b", "c", "c"], ["b", "b"]],
+    "id_kind", ["str", "int", "pandas_categorical", "polars_categorical"]
+)
+def test_static_features_follow_the_series_in_df(id_kind):
+    df, static_df = _static_alignment_frames(id_kind)
+
+    dataset, uids, *_ = TimeSeriesDataset.from_df(df=df, static_df=static_df)
+
+    expected = [float(str(uid).lstrip("s")) for uid in uids.to_list()]
+    np.testing.assert_array_equal(dataset.static.numpy()[:, 0], expected)
+
+
+@pytest.mark.parametrize(
+    "static_ids, message",
+    [
+        (["b"], r"missing: \['c'\]"),
+        (["a", "b"], r"missing: \['c'\]"),
+        (["b", "c", "c"], r"duplicated: \['c'\]"),
+        (["b", "b"], r"missing: \['c'\]; duplicated: \['b'\]"),
+    ],
     ids=["short", "wrong", "dup", "dup_for_missing"],
 )
-def test_static_df_must_cover_each_series_once(static_ids):
+def test_static_df_must_cover_each_series_once(static_ids, message):
     df = pd.DataFrame(
-        {"unique_id": ["b", "b", "c", "c"], "ds": [1, 2, 1, 2], "y": [1.0, 2.0, 3.0, 4.0]}
+        {
+            "unique_id": ["b", "b", "c", "c"],
+            "ds": [1, 2, 1, 2],
+            "y": [1.0, 2.0, 3.0, 4.0],
+        }
     )
     static_df = pd.DataFrame(
         {"unique_id": static_ids, "group": np.arange(len(static_ids), dtype=float)}
     )
 
-    with pytest.raises(ValueError, match="exactly one row for each series"):
+    with pytest.raises(ValueError, match=message):
+        TimeSeriesDataset.from_df(df=df, static_df=static_df)
+
+
+def test_static_df_ids_must_have_the_type_of_df_ids():
+    df = pd.DataFrame({"unique_id": [1, 1], "ds": [1, 2], "y": [1.0, 2.0]})
+    static_df = pd.DataFrame({"unique_id": ["1"], "group": [1.0]})
+
+    with pytest.raises(ValueError, match="same type"):
         TimeSeriesDataset.from_df(df=df, static_df=static_df)
 
 

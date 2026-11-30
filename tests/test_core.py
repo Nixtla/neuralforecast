@@ -1983,6 +1983,29 @@ def test_neural_forecast_pandas_polars_compatibility(setup_airplane_data, setup_
     assert_equal_dfs(cv_res, cv_res_pl)
 
 
+def test_predict_with_full_static_df_on_a_subset_of_series():
+    # Extra series in static_df must not shift the static rows of the others.
+    model = MLP(
+        h=12,
+        input_size=24,
+        stat_exog_list=["airline1"],
+        max_steps=2,
+        enable_progress_bar=False,
+        logger=False,
+    )
+    nf = NeuralForecast(models=[model], freq="ME")
+    nf.fit(df=AirPassengersPanel, static_df=AirPassengersStatic)
+    subset = AirPassengersPanel[AirPassengersPanel["unique_id"] == "Airline2"]
+
+    with_all_rows = nf.predict(df=subset, static_df=AirPassengersStatic)
+    with_own_row = nf.predict(
+        df=subset,
+        static_df=AirPassengersStatic[AirPassengersStatic["unique_id"] == "Airline2"],
+    )
+
+    pd.testing.assert_frame_equal(with_all_rows, with_own_row)
+
+
 def test_predict_insample_step_size_polars(setup_airplane_data_polars):
     """Test predict_insample with different step_size values using Polars dataframes."""
     AirPassengers_pl, _ = setup_airplane_data_polars
