@@ -64,6 +64,13 @@ def resolve_decoder_activation(activation, ignored_because, default="ReLU"):
     return default if activation is None else activation
 
 
+def _safe_affine_denominator(weight, eps):
+    """Clamp near-zero RevIN affine weights without a denorm gradient."""
+    floor = torch.full_like(weight, eps)
+    signed_floor = torch.where(weight < 0, -floor, floor)
+    return torch.where(weight.abs() <= floor, signed_floor, weight)
+
+
 class MLP(nn.Module):  
     """Multi-Layer Perceptron for time series forecasting.
 
@@ -297,6 +304,30 @@ class TemporalConvolutionEncoder(nn.Module):
         x = x.permute(0, 2, 1).contiguous()
         return x
 
+def _channel_first_dropout(dropout, x):
+    """Apply `dropout` to `x` of shape `[B, L, C]` with the mask drawn as `[B, C, L]`.
+
+    Dropout masks follow memory order. The feed-forward layers used to be
+    `nn.Conv1d(kernel_size=1)`, which kept activations channel-first, so drawing
+    the mask the same way keeps seeded training runs identical to that version.
+    """
+    if not dropout.training or dropout.p == 0:
+        return x
+    return dropout(x.transpose(-1, 1).contiguous()).transpose(-1, 1)
+
+
+def _squeeze_conv1x1_ffn_weights(state_dict, prefix, *args):
+    """Load FFN weights saved when `conv1`/`conv2` were `nn.Conv1d(kernel_size=1)`.
+
+    A 1x1 convolution over channels is a linear layer, so the old `[out, in, 1]`
+    weights are squeezed to the `[out, in]` shape `nn.Linear` expects.
+    """
+    for name in ("conv1.weight", "conv2.weight"):
+        weight = state_dict.get(prefix + name)
+        if weight is not None and weight.dim() == 3:
+            state_dict[prefix + name] = weight.squeeze(-1)
+
+
 class TransEncoderLayer(nn.Module):  
     """Transformer Encoder Layer.  
 
@@ -323,8 +354,8 @@ class TransEncoderLayer(nn.Module):
     Notes:
         The layer applies two main operations in sequence:
         1. Self-attention on the input with dropout, residual connection, and normalization
-        2. Position-wise feed-forward network using 1D convolutions with dropout applied twice
-           (after the first convolution with activation, and after the second convolution),
+        2. Position-wise feed-forward network using two linear layers with dropout applied twice
+           (after the first linear layer with activation, and after the second linear layer),
            residual connection, and normalization
 
         This layer is used as a building block in transformer-based models like Informer,
@@ -342,12 +373,9 @@ class TransEncoderLayer(nn.Module):
         super(TransEncoderLayer, self).__init__()
         conv_hidden_size = conv_hidden_size or 4 * hidden_size
         self.attention = attention
-        self.conv1 = nn.Conv1d(
-            in_channels=hidden_size, out_channels=conv_hidden_size, kernel_size=1
-        )
-        self.conv2 = nn.Conv1d(
-            in_channels=conv_hidden_size, out_channels=hidden_size, kernel_size=1
-        )
+        self.conv1 = nn.Linear(hidden_size, conv_hidden_size)
+        self.conv2 = nn.Linear(conv_hidden_size, hidden_size)
+        self._register_load_state_dict_pre_hook(_squeeze_conv1x1_ffn_weights)
         self.norm1 = nn.LayerNorm(hidden_size)
         self.norm2 = nn.LayerNorm(hidden_size)
         self.dropout = nn.Dropout(dropout)
@@ -359,8 +387,8 @@ class TransEncoderLayer(nn.Module):
         x = x + self.dropout(new_x)
 
         y = x = self.norm1(x)
-        y = self.dropout(self.activation(self.conv1(y.transpose(-1, 1))))
-        y = self.dropout(self.conv2(y).transpose(-1, 1))
+        y = _channel_first_dropout(self.dropout, self.activation(self.conv1(y)))
+        y = _channel_first_dropout(self.dropout, self.conv2(y))
 
         return self.norm2(x + y), attn
 
@@ -448,7 +476,7 @@ class TransDecoderLayer(nn.Module):
         The layer applies three main operations in sequence:
         1. Masked self-attention on the decoder input with dropout, residual connection, and normalization
         2. Cross-attention between decoder and encoder outputs with dropout, residual connection, and normalization
-        3. Position-wise feed-forward network using 1D convolutions with dropout applied twice (after each convolution),
+        3. Position-wise feed-forward network using two linear layers with dropout applied twice (after each linear layer),
            residual connection, and normalization
     """
 
@@ -465,12 +493,9 @@ class TransDecoderLayer(nn.Module):
         conv_hidden_size = conv_hidden_size or 4 * hidden_size
         self.self_attention = self_attention
         self.cross_attention = cross_attention
-        self.conv1 = nn.Conv1d(
-            in_channels=hidden_size, out_channels=conv_hidden_size, kernel_size=1
-        )
-        self.conv2 = nn.Conv1d(
-            in_channels=conv_hidden_size, out_channels=hidden_size, kernel_size=1
-        )
+        self.conv1 = nn.Linear(hidden_size, conv_hidden_size)
+        self.conv2 = nn.Linear(conv_hidden_size, hidden_size)
+        self._register_load_state_dict_pre_hook(_squeeze_conv1x1_ffn_weights)
         self.norm1 = nn.LayerNorm(hidden_size)
         self.norm2 = nn.LayerNorm(hidden_size)
         self.norm3 = nn.LayerNorm(hidden_size)
@@ -486,8 +511,8 @@ class TransDecoderLayer(nn.Module):
         )
 
         y = x = self.norm2(x)
-        y = self.dropout(self.activation(self.conv1(y.transpose(-1, 1))))
-        y = self.dropout(self.conv2(y).transpose(-1, 1))
+        y = _channel_first_dropout(self.dropout, self.activation(self.conv1(y)))
+        y = _channel_first_dropout(self.dropout, self.conv2(y))
 
         return self.norm3(x + y)
 
@@ -660,7 +685,8 @@ class FullAttention(nn.Module):
         attention_dropout (float, optional): Dropout rate applied to attention  
             weights.
         output_attention (bool, optional): If True, returns attention weights along
-            with output. If False, uses efficient flash attention.
+            with output. If False, uses PyTorch's `scaled_dot_product_attention`, which
+            keeps the flash kernel available when no explicit `attn_mask` is passed.
 
     Returns:
         (torch.Tensor): Attention output of shape [batch, seq_len, n_heads, head_dim].
@@ -669,10 +695,12 @@ class FullAttention(nn.Module):
 
     Notes:
         - When output_attention=False, uses PyTorch's optimized scaled_dot_product_attention
-          for better performance (flash attention).
+          for better performance. With no explicit `attn_mask` the causal mask is requested via
+          its `is_causal` flag, which keeps the flash kernel available; a boolean `attn_mask`
+          forces the math kernel.
         - When output_attention=True, computes attention explicitly using einsum operations.
-        - If mask_flag=True and no attn_mask is provided, automatically creates a
-          TriangularCausalMask for autoregressive attention.
+        - If mask_flag=True and no attn_mask is provided, applies a causal mask: the
+          TriangularCausalMask built for the explicit path, the `is_causal` flag otherwise.
         - The tau and delta parameters are accepted for API compatibility but unused.
     """
 
@@ -700,13 +728,23 @@ class FullAttention(nn.Module):
             v = values.permute(0, 2, 1, 3)
 
             scale = self.scale or 1.0 / math.sqrt(E)
+            # Instantiate the same default mask the explicit path builds, but hand it to SDPA as
+            # `is_causal` -- allocating one and inverting it is pure overhead, and a concrete
+            # `attn_mask` would rule out the flash kernel.
+            #
+            # Only the default mask is guarded by `L == S`: a caller-supplied mask is always
+            # applied, so a causal mask on queries and keys of different lengths fails loudly
+            # here as it does in the explicit path instead of being dropped.
+            is_causal = self.mask_flag and attn_mask is None and L == S
+            # TriangularCausalMask uses True = drop; SDPA's boolean mask uses True = keep.
+            sdpa_mask = ~attn_mask.mask if (self.mask_flag and attn_mask is not None) else None
+
             attn_output = F.scaled_dot_product_attention(
                 q,
                 k,
                 v,
-                attn_mask=(
-                    attn_mask.mask[:, 0] if (self.mask_flag and attn_mask) else None
-                ),
+                attn_mask=sdpa_mask,
+                is_causal=is_causal,
                 dropout_p=self.dropout.p if self.training else 0.0,
                 scale=scale,
             )
@@ -1229,7 +1267,8 @@ class RevIN(nn.Module):
             return x
         if self.affine:
             x = x - self.affine_bias
-            x = x / (self.affine_weight + self.eps * self.eps)
+            denominator = _safe_affine_denominator(self.affine_weight, self.eps)
+            x = x / denominator
         x = x * self.stdev
         if self.subtract_last:
             x = x + self.last
@@ -1316,7 +1355,8 @@ class RevINMultivariate(nn.Module):
         # Reverse the normalization
         if self.affine:
             x = x - self.affine_bias
-            x = x / self.affine_weight
+            denominator = _safe_affine_denominator(self.affine_weight, self.eps)
+            x = x / denominator
 
         x = x * self.batch_std
         x = x + self.batch_mean
