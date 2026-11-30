@@ -400,10 +400,17 @@ def test_recovery_keeps_num_pieces_out_of_the_default():
     assert roundtrip(loss).outputsize_multiplier == loss.outputsize_multiplier
 
 
+def _mqloss_with_renamed_outputs():
+    # A rebuild from the recovered arguments can't reproduce these names.
+    loss = MQLoss(level=[80, 90])
+    loss.output_names = [f"{name}-renamed" for name in loss.output_names]
+    return loss
+
+
 def test_recovery_fails_loudly_when_it_would_change_the_loss(monkeypatch):
     from neuralforecast import _serialization
 
-    loss = MQLoss(level=[80, 90])
+    loss = _mqloss_with_renamed_outputs()
     del loss._nf_init_kwargs
     monkeypatch.setattr(_serialization, "_LOSS_DERIVED_STATE", ())
     monkeypatch.setattr(
@@ -545,7 +552,7 @@ def test_every_scaler_type_round_trips(scaler_type):
     "make_loss",
     [
         lambda: DistributionLoss(distribution="Normal"),
-        lambda: MQLoss(level=[80, 90]),
+        _mqloss_with_renamed_outputs,
     ],
     ids=["DistributionLoss", "MQLoss"],
 )
