@@ -1,8 +1,9 @@
+import pytest
 import torch
 import torch.nn.functional as F
 
 from neuralforecast import NeuralForecast
-from neuralforecast.losses.pytorch import DistributionLoss
+from neuralforecast.losses.pytorch import DistributionLoss, Tweedie
 from neuralforecast.models import MLP
 from neuralforecast.utils import generate_series
 
@@ -55,14 +56,10 @@ def test_identity_scaler_forecasts_are_not_constant():
     assert nf.predict()["MLP"].std() > 0.5 * df["y"].std()
 
 
-def test_tweedie_variance_matches_mean_variance_relationship():
-    from neuralforecast.losses.pytorch import Tweedie
-
-    mean = torch.tensor([1.0, 2.0, 3.0])
-    rho = 1.5
-    dist = Tweedie(log_mu=torch.log(mean), rho=rho)
-
-    expected_variance = mean.pow(rho)
-
-    torch.testing.assert_close(dist.variance, expected_variance)
-    torch.testing.assert_close(dist.stddev, expected_variance.sqrt())
+@pytest.mark.parametrize("rho", [1.2, 1.5, 1.8])
+def test_variance_matches_the_sampler(rho):
+    torch.manual_seed(0)
+    dist = Tweedie(log_mu=torch.log(torch.tensor([0.5, 2.0, 10.0])), rho=rho)
+    samples = dist.sample((200_000,))
+    torch.testing.assert_close(samples.var(0), dist.variance, rtol=0.05, atol=0)
+    torch.testing.assert_close(dist.stddev, dist.variance.sqrt())
