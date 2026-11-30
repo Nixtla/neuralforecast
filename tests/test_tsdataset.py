@@ -1,3 +1,5 @@
+from urllib.parse import unquote
+
 import numpy as np
 import pandas as pd
 import polars
@@ -319,6 +321,69 @@ def test_static_df_ids_must_have_the_type_of_df_ids():
     with pytest.raises(ValueError, match="same type"):
         TimeSeriesDataset.from_df(df=df, static_df=static_df)
 
+
+
+@pytest.mark.parametrize("with_extra", [False, True], ids=["same_ids", "extra_id"])
+@pytest.mark.parametrize("order", ["sorted", "reversed"])
+@pytest.mark.parametrize(
+    "id_kind", ["str", "int", "pandas_categorical", "polars", "url_encoded"]
+)
+def test_local_files_static_features_follow_the_directories(
+    tmp_path, id_kind, order, with_extra
+):
+    if id_kind == "int":
+        ids = list(range(12))
+    elif id_kind == "url_encoded":
+        ids = [f"s {i}" for i in range(12)]
+    else:
+        ids = [f"s{i}" for i in range(12)]
+    df = pd.DataFrame(
+        {"unique_id": np.repeat(ids, 3), "ds": np.tile(np.arange(3), 12), "y": 1.0}
+    )
+    df.to_parquet(tmp_path, partition_cols=["unique_id"], index=False)
+    directories = sorted(str(path) for path in tmp_path.iterdir())
+    if order == "reversed":
+        directories = directories[::-1]
+    # static_df is in another order, and may hold a series without a directory
+    static_df = pd.DataFrame(
+        {"unique_id": ids[::-1], "group": np.arange(12, dtype=float)[::-1]}
+    )
+    if with_extra:
+        extra = pd.DataFrame(
+            {"unique_id": [99 if id_kind == "int" else "extra"], "group": [-1.0]}
+        )
+        static_df = pd.concat([static_df, extra], ignore_index=True)
+    if id_kind == "pandas_categorical":
+        static_df["unique_id"] = pd.Categorical(
+            static_df["unique_id"], categories=static_df["unique_id"]
+        )
+    if id_kind == "polars":
+        static_df = polars.from_pandas(static_df)
+    original = static_df.clone() if id_kind == "polars" else static_df.copy()
+
+    dataset = LocalFilesTimeSeriesDataset.from_data_directories(
+        directories, static_df=static_df
+    )
+
+    str_ids = [str(uid) for uid in ids]
+    expected = [str_ids.index(unquote(path.split("=")[-1])) for path in directories]
+    np.testing.assert_array_equal(dataset.static.numpy()[:, 0], expected)
+    if id_kind == "polars":
+        assert static_df.equals(original)
+    else:
+        pd.testing.assert_frame_equal(static_df, original)
+
+
+def test_local_files_static_df_must_cover_each_directory(tmp_path):
+    df = pd.DataFrame({"unique_id": ["a", "b"], "ds": [1, 1], "y": [1.0, 2.0]})
+    df.to_parquet(tmp_path, partition_cols=["unique_id"], index=False)
+    directories = sorted(str(path) for path in tmp_path.iterdir())
+    static_df = pd.DataFrame({"unique_id": ["a"], "group": [1.0]})
+
+    with pytest.raises(ValueError, match=r"missing: \['b'\]"):
+        LocalFilesTimeSeriesDataset.from_data_directories(
+            directories, static_df=static_df
+        )
 
 def test_eq_same_values(setup_data):
     temporal_df, sorted_temporal_df, unsorted_temporal_df = setup_data
