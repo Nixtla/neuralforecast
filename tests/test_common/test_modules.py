@@ -14,6 +14,8 @@ from neuralforecast.common._modules import (
 )
 from neuralforecast.models import autoformer, fedformer, timexer
 
+from ..test_models.test_helpers import assert_prelu_slopes_are_independent
+
 
 @pytest.mark.parametrize("num_layers", [2, 3])
 @pytest.mark.parametrize("hidden_size", [0, -1])
@@ -215,7 +217,7 @@ def test_full_attention_does_not_drop_a_caller_mask_of_wrong_shape():
         attentive(q, keys, keys, attn_mask=mask)
 
 
-def test_mlp_prelu_has_independent_parameters():
+def test_mlp_prelu_slopes_are_independent():
     mlp = MLP(
         in_features=8,
         out_features=1,
@@ -224,14 +226,7 @@ def test_mlp_prelu_has_independent_parameters():
         num_layers=4,
         dropout=0.0,
     )
-    prelus = [
-        module
-        for module in mlp.layers
-        if isinstance(module, nn.PReLU)
-    ]
-    assert len(prelus) == 3
-    assert len({id(module) for module in prelus}) == 3
-    assert len({id(module.weight) for module in prelus}) == 3
+    assert_prelu_slopes_are_independent(mlp.layers)
 
 
 @pytest.mark.parametrize("revin_cls", [RevIN, RevINMultivariate])
