@@ -1,7 +1,10 @@
 import pytest
 import torch
 
+from neuralforecast import NeuralForecast
 from neuralforecast.losses.pytorch import TukeyLoss
+from neuralforecast.models import MLP
+from neuralforecast.utils import AirPassengersDF
 
 
 def test_tukey_values_and_gradients():
@@ -24,17 +27,21 @@ def test_tukey_values_and_gradients():
     assert gradient[5] > 0  # Preserve the gradient even for tiny residuals.
 
 
+def _insample_std(y_insample):
+    return y_insample.std(dim=1, correction=0, keepdim=True)
+
+
 @pytest.mark.parametrize("normalize", [False, True])
 def test_tukey_mask_and_normalization(normalize):
     y = torch.tensor([1.0, 2.0, 4.0, 100.0], dtype=torch.float64).reshape(1, 4, 1)
+    y_insample = torch.tensor([0.0, 3.0, 6.0], dtype=torch.float64).reshape(1, 3, 1)
     prediction = (y + 0.5).requires_grad_()
     mask = torch.tensor([1.0, 1.0, 1.0, 0.0], dtype=torch.float64).reshape_as(y)
     loss = TukeyLoss(normalize=normalize)
-    actual = loss(y, prediction, mask=mask)
-    cropped = loss(y[:, :3], prediction[:, :3])
+    actual = loss(y, prediction, y_insample=y_insample, mask=mask)
+    cropped = loss(y[:, :3], prediction[:, :3], y_insample=y_insample)
     torch.testing.assert_close(actual, cropped)
-    std = y[:, :3].std(dim=1, correction=0, keepdim=True)
-    scale = std.clamp(min=1) if normalize else 1
+    scale = _insample_std(y_insample) if normalize else 1
     reference = TukeyLoss(normalize=False)(y[:, :3] / scale, prediction[:, :3] / scale)
     torch.testing.assert_close(actual, reference)
     gradient, = torch.autograd.grad(actual, prediction)
@@ -46,53 +53,92 @@ def test_tukey_mask_and_normalization(normalize):
 def test_tukey_series_independence(normalize):
     y = torch.tensor([1.0, 2.0, 4.0], dtype=torch.float64).reshape(1, 3, 1)
     y = torch.cat([y, 100 * y + 10], dim=-1)
+    y_insample = torch.cat([y, 50 * y], dim=1)
     prediction = y + torch.tensor([0.2, 5.0])
     loss = TukeyLoss(normalize=normalize)
-    expected = (loss(y[..., :1], prediction[..., :1]) + loss(y[..., 1:], prediction[..., 1:])) / 2
-    torch.testing.assert_close(loss(y, prediction), expected)
+    expected = (
+        loss(y[..., :1], prediction[..., :1], y_insample=y_insample[..., :1])
+        + loss(y[..., 1:], prediction[..., 1:], y_insample=y_insample[..., 1:])
+    ) / 2
+    torch.testing.assert_close(loss(y, prediction, y_insample=y_insample), expected)
 
 
 @pytest.mark.parametrize("normalize", [False, True])
 def test_tukey_masked_nonfinite_and_empty(normalize):
     y = torch.tensor([1.0, 2.0, 4.0, float("nan")]).reshape(1, 4, 1)
+    y_insample = torch.tensor([0.0, 3.0, 6.0]).reshape(1, 3, 1)
     prediction = torch.tensor([1.5, 2.5, 4.5, float("nan")]).reshape_as(y).requires_grad_()
     mask = torch.tensor([1.0, 0.5, 2.0, 0.0]).reshape_as(y)
     loss = TukeyLoss(normalize=normalize)
-    actual = loss(y, prediction, mask=mask)
-    std = y[:, :3].std(dim=1, correction=0, keepdim=True)
-    scale = std.clamp(min=1) if normalize else 1
+    actual = loss(y, prediction, y_insample=y_insample, mask=mask)
+    scale = _insample_std(y_insample) if normalize else 1
     expected = TukeyLoss(normalize=False)(y[:, :3] / scale, prediction[:, :3] / scale)
     torch.testing.assert_close(actual, expected)
     gradient, = torch.autograd.grad(actual, prediction)
     assert torch.isfinite(gradient).all()
     assert gradient[:, -1] == 0
-    empty = loss(y, prediction, mask=torch.zeros_like(mask))
+    empty = loss(y, prediction, y_insample=y_insample, mask=torch.zeros_like(mask))
     assert empty == 0
     gradient, = torch.autograd.grad(empty, prediction)
     assert torch.equal(gradient, torch.zeros_like(gradient))
 
 
-@pytest.mark.parametrize("y", [[[3.0]], [[2.0], [2.0], [2.0]]], ids=["h1", "flat"])
-def test_tukey_zero_spread_horizon_keeps_gradient(y):
-    # A single-step horizon or a flat target has no spread to normalize by.
-    y = torch.tensor(y).unsqueeze(0)
+def test_tukey_single_step_horizon_is_normalized_by_the_input_window():
+    # A one-step horizon has no spread of its own; a residual of 300 is three
+    # input-window standard deviations, inside the cutoff, so it keeps a gradient.
+    y = torch.tensor([[[500.0]]])
+    y_insample = torch.tensor([0.0, 200.0]).reshape(1, 2, 1)
+    prediction = (y + 300).requires_grad_()
+    actual = TukeyLoss()(y, prediction, y_insample=y_insample)
+    torch.testing.assert_close(
+        actual, TukeyLoss(normalize=False)(y / 100, prediction / 100)
+    )
+    gradient, = torch.autograd.grad(actual, prediction)
+    assert (gradient > 0).all()
+
+
+def test_tukey_constant_input_window_leaves_residuals_unscaled():
+    y = torch.tensor([[[2.0], [3.0]]])
+    y_insample = torch.full((1, 4, 1), 0.1)
     prediction = (y + 0.5).requires_grad_()
-    actual = TukeyLoss()(y, prediction)
+    actual = TukeyLoss()(y, prediction, y_insample=y_insample)
     torch.testing.assert_close(actual, TukeyLoss(normalize=False)(y, prediction))
     gradient, = torch.autograd.grad(actual, prediction)
     assert (gradient > 0).all()
 
 
-@pytest.mark.parametrize("normalize", [False, True])
-def test_tukey_infinite_prediction_gives_infinite_loss(normalize):
-    # A large finite outlier saturates, but an overflowed prediction must not.
+@pytest.mark.parametrize("scale", [1e-3, 1.0, 1e3])
+def test_tukey_normalization_does_not_depend_on_units(scale):
+    # The same series in other units gives the same loss, and a residual of six
+    # input-window standard deviations is rejected at every scale.
+    y_insample = torch.sin(torch.linspace(0, 6, 24, dtype=torch.float64)).reshape(1, 24, 1)
+    y = y_insample[:, -4:] + 0.1
+    offset = torch.tensor([0.1, 0.2, 6.0, -0.1], dtype=torch.float64).reshape_as(y)
+    offset = offset * _insample_std(y_insample)
+    prediction = ((y + offset) * scale).requires_grad_()
+    actual = TukeyLoss()(y * scale, prediction, y_insample=y_insample * scale)
+    expected = TukeyLoss()(y, y + offset, y_insample=y_insample)
+    torch.testing.assert_close(actual, expected)
+    gradient, = torch.autograd.grad(actual, prediction)
+    assert gradient[0, 2, 0] == 0
+    assert (gradient[0, [0, 1], 0] > 0).all()
+
+
+def test_tukey_normalization_requires_the_input_window():
+    y = torch.zeros(1, 2, 1)
+    with pytest.raises(ValueError, match="y_insample"):
+        TukeyLoss()(y, y + 1)
+
+
+def test_tukey_masked_infinite_prediction_is_ignored():
     y = torch.zeros(1, 3, 1)
+    y_insample = torch.tensor([0.0, 2.0]).reshape(1, 2, 1)
     prediction = torch.tensor([0.5, 0.1, float("inf")]).reshape(1, 3, 1)
-    loss = TukeyLoss(normalize=normalize)
-    assert torch.isinf(loss(y, prediction))
     mask = torch.tensor([1.0, 1.0, 0.0]).reshape_as(y)
+    loss = TukeyLoss()
     torch.testing.assert_close(
-        loss(y, prediction, mask=mask), loss(y[:, :2], prediction[:, :2])
+        loss(y, prediction, y_insample=y_insample, mask=mask),
+        loss(y[:, :2], prediction[:, :2], y_insample=y_insample),
     )
 
 
@@ -107,8 +153,12 @@ def test_tukey_large_outlier_has_finite_zero_gradient():
 def test_tukey_normalization_accepts_two_dimensional_inputs():
     y = torch.tensor([[1.0, 2.0, 4.0], [10.0, 20.0, 40.0]])
     prediction = y + 0.5
+    y_insample = torch.tensor([[0.0, 3.0], [0.0, 30.0]])
     loss = TukeyLoss()
-    torch.testing.assert_close(loss(y, prediction), loss(y.unsqueeze(-1), prediction.unsqueeze(-1)))
+    torch.testing.assert_close(
+        loss(y, prediction, y_insample=y_insample),
+        loss(y.unsqueeze(-1), prediction.unsqueeze(-1), y_insample=y_insample.unsqueeze(-1)),
+    )
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
@@ -117,10 +167,10 @@ def test_tukey_normalization_in_half_precision(dtype):
     # standard deviations are inside the cutoff and must keep their gradient.
     y = torch.tensor([0.0, 1000.0]).reshape(1, 2, 1)
     expected_prediction = (y + 1600).requires_grad_()
-    expected = TukeyLoss()(y, expected_prediction)
+    expected = TukeyLoss()(y, expected_prediction, y_insample=y)
     expected_gradient, = torch.autograd.grad(expected, expected_prediction)
     prediction = (y + 1600).to(dtype).requires_grad_()
-    actual = TukeyLoss()(y.to(dtype), prediction)
+    actual = TukeyLoss()(y.to(dtype), prediction, y_insample=y.to(dtype))
     gradient, = torch.autograd.grad(actual, prediction)
     assert actual.dtype == dtype
     torch.testing.assert_close(actual.float(), expected, rtol=1e-2, atol=0)
@@ -160,8 +210,31 @@ def test_tukey_half_precision_gradient_just_inside_cutoff(dtype):
 def test_tukey_integer_inputs_give_floating_loss(normalize):
     y = torch.tensor([0, 2, 5]).reshape(1, 3, 1)
     prediction = torch.tensor([1, 2, 3]).reshape(1, 3, 1)
-    actual = TukeyLoss(normalize=normalize)(y, prediction)
+    y_insample = torch.tensor([0, 4]).reshape(1, 2, 1)
+    loss = TukeyLoss(normalize=normalize)
+    actual = loss(y, prediction, y_insample=y_insample)
     assert actual.dtype == torch.get_default_dtype()
     torch.testing.assert_close(
-        actual, TukeyLoss(normalize=normalize)(y.float(), prediction.float())
+        actual, loss(y.float(), prediction.float(), y_insample=y_insample.float())
     )
+
+
+def test_tukey_trains_a_single_step_model_without_a_scaler():
+    # Raw AirPassengers residuals are in the hundreds; scaled by the horizon or
+    # left unscaled they all pass c, the gradient vanishes and nothing trains.
+    model = MLP(
+        h=1,
+        input_size=24,
+        loss=TukeyLoss(),
+        scaler_type="identity",
+        max_steps=50,
+        random_seed=1,
+        accelerator="cpu",
+        enable_progress_bar=False,
+        enable_model_summary=False,
+        logger=False,
+    )
+    nf = NeuralForecast(models=[model], freq="ME")
+    nf.fit(AirPassengersDF.iloc[:-1])
+    prediction = nf.predict()["MLP"].item()
+    assert abs(prediction - AirPassengersDF["y"].iloc[-1]) < 50

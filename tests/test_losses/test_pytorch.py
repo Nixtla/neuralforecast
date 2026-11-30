@@ -21,6 +21,7 @@ from neuralforecast.losses.pytorch import (
     HuberIQLoss,
     IQLoss,
     QuantileLoss,
+    TukeyLoss,
     sCRPS,
     _divide_no_nan,
     _weighted_mean,
@@ -383,7 +384,15 @@ def test_divide_no_nan_no_nan_gradient_on_zero_denominator():
 
 
 @pytest.mark.parametrize(
-    "loss_cls", [MAE, MSE, RMSE, MAPE, lambda: QuantileLoss(q=0.5)]
+    "loss_cls",
+    [
+        MAE,
+        MSE,
+        RMSE,
+        MAPE,
+        lambda: QuantileLoss(q=0.5),
+        lambda: TukeyLoss(normalize=False),
+    ],
 )
 @pytest.mark.parametrize("bad_value", [float("inf"), float("-inf"), float("nan")])
 def test_losses_do_not_hide_diverged_predictions(loss_cls, bad_value):
