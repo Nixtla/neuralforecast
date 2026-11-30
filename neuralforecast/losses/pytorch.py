@@ -13,6 +13,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from neuralforecast._serialization import _SerializableLoss
+from neuralforecast.utils import _format_level
 from torch.distributions import (
     AffineTransform,
     Bernoulli,
@@ -605,7 +606,9 @@ def level_to_outputs(level):
         level = unique_level
 
     qs = sum([[50 - l / 2, 50 + l / 2] for l in level], [])
-    output_names = sum([[f"-lo-{l}", f"-hi-{l}"] for l in level], [])
+    output_names = sum(
+        [[f"-lo-{_format_level(l)}", f"-hi-{_format_level(l)}"] for l in level], []
+    )
 
     sort_idx = np.argsort(qs)
     quantiles = np.array(qs)[sort_idx]
@@ -630,9 +633,9 @@ def quantiles_to_outputs(quantiles):
     output_names = []
     for q in quantiles:
         if q < 0.50:
-            output_names.append(f"-lo-{np.round(100-200*q,2)}")
+            output_names.append(f"-lo-{_format_level(100 - 200 * q)}")
         elif q > 0.50:
-            output_names.append(f"-hi-{np.round(100-200*(1-q),2)}")
+            output_names.append(f"-hi-{_format_level(100 - 200 * (1 - q))}")
         else:
             output_names.append("-median")
     return quantiles, output_names
