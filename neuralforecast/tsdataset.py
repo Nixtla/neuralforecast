@@ -15,7 +15,7 @@ import pytorch_lightning as pl
 import torch
 import utilsforecast.processing as ufp
 from torch.utils.data import DataLoader, Dataset
-from utilsforecast.compat import DataFrame, pl_Series
+from utilsforecast.compat import DataFrame, Series, pl_Series
 
 
 class TimeSeriesLoader(DataLoader):
@@ -256,8 +256,18 @@ class TimeSeriesDataset(BaseTimeSeriesDataset):
     __hash__ = None  # type: ignore[assignment]
 
     def align(
-        self, df: DataFrame, id_col: str, time_col: str, target_col: str
+        self,
+        df: DataFrame,
+        id_col: str,
+        time_col: str,
+        target_col: str,
+        ids: Optional[Series] = None,
     ) -> "TimeSeriesDataset":
+        """Build a dataset from `df` with the temporal columns of this dataset.
+
+        If `ids` (the series of this dataset, in order) is given, the series of
+        the returned dataset follow `ids`, matched by id, so it can be appended.
+        """
         # Protect consistency
         df = ufp.copy_if_pandas(df, deep=False)
 
@@ -273,13 +283,40 @@ class TimeSeriesDataset(BaseTimeSeriesDataset):
         df = df[[id_col, time_col] + temporal_cols.tolist()]
 
         # Process future_df
-        dataset, *_ = TimeSeriesDataset.from_df(
+        dataset, df_ids, *_ = TimeSeriesDataset.from_df(
             df=df,
             id_col=id_col,
             time_col=time_col,
             target_col=target_col,
         )
+        if ids is not None:
+            # both sides are sorted by id, but not always in the same order
+            # (e.g. pandas categorical ids sort in category order)
+            pos = TimeSeriesDataset._series_positions(df_ids, ids)
+            sizes = np.diff(dataset.indptr)[pos]
+            indptr = np.append(0, sizes.cumsum()).astype(dataset.indptr.dtype)
+            rows = np.arange(indptr[-1]) + np.repeat(
+                dataset.indptr[:-1][pos] - indptr[:-1], sizes
+            )
+            dataset = TimeSeriesDataset(
+                temporal=dataset.temporal[rows],
+                temporal_cols=dataset.temporal_cols,
+                indptr=indptr,
+                y_idx=dataset.y_idx,
+            )
         return dataset
+
+    @staticmethod
+    def _series_positions(df_ids, ids) -> np.ndarray:
+        """Position in `df_ids` of each id in `ids`, matched by value."""
+        pos = pd.Index(df_ids.to_list()).get_indexer(ids.to_list())
+        if (pos == -1).any():
+            missing = [uid for uid, p in zip(ids.to_list(), pos) if p == -1]
+            raise ValueError(f"Missing rows for the series: {missing[:5]}")
+        if len(df_ids) > len(ids):
+            extra = sorted(set(df_ids.to_list()) - set(ids.to_list()), key=str)
+            raise ValueError(f"Found rows for unknown series: {extra[:5]}")
+        return pos
 
     def append(self, futr_dataset: "TimeSeriesDataset") -> "TimeSeriesDataset":
         """Add future observations to the dataset.
