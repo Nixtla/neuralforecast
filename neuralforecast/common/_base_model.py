@@ -1661,13 +1661,18 @@ class BaseModel(pl.LightningModule):
         return y_loc, y_scale
 
     def _keep_window_stats(self, loc, scale):
-        # Called by models that normalize their own input windows. Returns whether
-        # the model should apply the inverse normalization to its output.
-        # Distribution heads emit parameters, not target values. Keep the window
-        # statistics for the loss's parameter-specific links instead of applying
-        # the inverse normalization to every output channel. Learned RevIN affine
-        # parameters still transform the inputs; they do not transform logits,
-        # degrees of freedom or unconstrained dispersion parameters.
+        """Keep a model's window statistics for distribution heads.
+
+        Called by models that normalize their own input windows. Distribution
+        heads emit parameters, not target values, so instead of applying the
+        inverse normalization to every output channel, the statistics are kept
+        for the loss's parameter-specific links (see `_distribution_args`).
+        Learned RevIN affine parameters still transform the inputs; they do not
+        transform logits, degrees of freedom or dispersion parameters.
+
+        Returns:
+            bool: Whether the model should apply its inverse normalization.
+        """
         if self.loss.is_distribution_output:
             self._distribution_output_scale = (loc, scale)
             return False
