@@ -34,6 +34,13 @@ def _raise(*args, **kwargs):
     raise RuntimeError("interrupted")
 
 
+def _fail_predict(nf, monkeypatch, **predict_kwargs):
+    monkeypatch.setattr(nf.models[0], "forward", _raise)
+    with pytest.raises(RuntimeError, match="interrupted"):
+        nf.predict(**predict_kwargs)
+    monkeypatch.undo()
+
+
 def _fit(model):
     nf = NeuralForecast([model], freq="ME")
     nf.fit(DF)
@@ -62,29 +69,23 @@ def _record_training_steps(model):
     ],
     ids=["direct", "h_above_model_h", "recurrent"],
 )
-def test_failed_predict_keeps_training_mode(make_model, predict_kwargs, training):
+def test_failed_predict_keeps_training_mode(
+    make_model, predict_kwargs, training, monkeypatch
+):
     nf = _fit(make_model())
     model = nf.models[0]
     model.train(training)
 
-    forward = model.forward
-    model.forward = _raise
-    with pytest.raises(RuntimeError, match="interrupted"):
-        nf.predict(**predict_kwargs)
-    model.forward = forward
+    _fail_predict(nf, monkeypatch, **predict_kwargs)
 
     assert model.training is training
 
 
-def test_failed_predict_does_not_leave_next_fit_in_eval_mode():
+def test_failed_predict_does_not_leave_next_fit_in_eval_mode(monkeypatch):
     nf = _fit(_mlp())
     model = nf.models[0]
 
-    forward = model.forward
-    model.forward = _raise
-    with pytest.raises(RuntimeError, match="interrupted"):
-        nf.predict()
-    model.forward = forward
+    _fail_predict(nf, monkeypatch)
 
     seen = _record_training_steps(model)
     nf.fit(DF, use_init_models=False)
