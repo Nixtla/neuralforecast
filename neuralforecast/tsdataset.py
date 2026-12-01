@@ -140,9 +140,10 @@ class BaseTimeSeriesDataset(Dataset):
         return data, temporal_cols
 
     @staticmethod
-    def _extract_static_features(static_df, id_col):
+    def _extract_static_features(static_df, id_col, sort=True):
         if static_df is not None:
-            static_df = ufp.sort(static_df, by=id_col)
+            if sort:
+                static_df = ufp.sort(static_df, by=id_col)
             static_cols = [col for col in static_df.columns if col != id_col]
             static = ufp.to_numpy(static_df[static_cols])
             static_cols = pd.Index(static_cols)
@@ -382,15 +383,44 @@ class TimeSeriesDataset(BaseTimeSeriesDataset):
         )
 
     @staticmethod
-    def from_df(df, static_df=None, id_col="unique_id", time_col="ds", target_col="y"):
-        # TODO: protect on equality of static_df + df indexes
-        # Define indices if not given and then extract static features
-        static, static_cols = TimeSeriesDataset._extract_static_features(
-            static_df, id_col
-        )
+    def _align_static_df(static_df, ids, id_col):
+        """Return one row of `static_df` per series, in the order of `ids`.
 
+        Static features are looked up by series position, so rows are matched to
+        series by id rather than by sorting both sides.
+        """
+        static_ids = pd.Index(static_df[id_col].to_list())
+        series_ids = pd.Index(ids.to_list())
+        in_df = np.flatnonzero(static_ids.isin(series_ids))
+        static_ids = static_ids[in_df]
+        duplicated = static_ids[static_ids.duplicated()].unique().to_list()
+        if not duplicated:
+            rows = static_ids.get_indexer(series_ids)
+            missing = series_ids[rows == -1].to_list()
+        else:
+            missing = series_ids[~series_ids.isin(static_ids)].to_list()
+        if duplicated or missing:
+            details = []
+            if missing:
+                details.append(f"missing: {missing[:5]}")
+            if duplicated:
+                details.append(f"duplicated: {duplicated[:5]}")
+            raise ValueError(
+                "`static_df` must have exactly one row for each series in `df` "
+                f"({'; '.join(details)}). The id column must have the same type "
+                "in `df` and `static_df`."
+            )
+        return ufp.take_rows(static_df, in_df[rows])
+
+    @staticmethod
+    def from_df(df, static_df=None, id_col="unique_id", time_col="ds", target_col="y"):
         ids, times, data, indptr, sort_idxs = ufp.process_df(
             df, id_col, time_col, target_col
+        )
+        if static_df is not None:
+            static_df = TimeSeriesDataset._align_static_df(static_df, ids, id_col)
+        static, static_cols = TimeSeriesDataset._extract_static_features(
+            static_df, id_col, sort=False
         )
         # processor sets y as the first column
         temporal_cols = pd.Index(
@@ -649,7 +679,8 @@ class TimeSeriesDataModule(pl.LightningDataModule):
         valid_batch_size (int, optional): Batch size for validation. Defaults to 1024.
         drop_last (bool, optional): Whether to drop the last incomplete training batch. Defaults to False.
         shuffle_train (bool, optional): Whether to shuffle training data. Defaults to True.
-        **dataloaders_kwargs: Additional keyword arguments for data loaders.
+        **dataloaders_kwargs: Additional keyword arguments for data loaders. Training
+            and validation keep workers across epochs by default when num_workers > 0.
     """
 
     def __init__(
@@ -669,13 +700,20 @@ class TimeSeriesDataModule(pl.LightningDataModule):
         self.shuffle_train = shuffle_train
         self.dataloaders_kwargs = dataloaders_kwargs
 
+    @property
+    def _fit_dataloader_kwargs(self):
+        return {
+            "persistent_workers": self.dataloaders_kwargs.get("num_workers", 0) > 0,
+            **self.dataloaders_kwargs,
+        }
+
     def train_dataloader(self):
         loader = TimeSeriesLoader(
             self.dataset,
             batch_size=self.batch_size,
             shuffle=self.shuffle_train,
             drop_last=self.drop_last,
-            **self.dataloaders_kwargs
+            **self._fit_dataloader_kwargs
         )
         return loader
 
@@ -684,7 +722,7 @@ class TimeSeriesDataModule(pl.LightningDataModule):
             self.dataset,
             batch_size=self.valid_batch_size,
             shuffle=False,
-            **self.dataloaders_kwargs
+            **self._fit_dataloader_kwargs
         )
         return loader
 
