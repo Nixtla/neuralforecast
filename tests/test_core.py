@@ -1824,40 +1824,39 @@ def test_drop_last_loader_keeps_validation(model_cls, kwargs, loader_kwargs):
     assert nf.models[0].valid_trajectories
 
 
-@pytest.mark.parametrize("explicit_drop_last", [True, False])
-def test_fit_accepts_drop_last_in_dataloader_kwargs(explicit_drop_last):
-    # A dataloader kwarg that is also a named argument must not be passed twice.
+@pytest.mark.parametrize("explicit", [True, False])
+def test_fit_accepts_loader_args_in_dataloader_kwargs(explicit):
+    # Keys that are also named datamodule arguments must not be passed twice.
     recorded = {}
     real_datamodule = _base_model.TimeSeriesDataModule
 
     class _RecordingDataModule(real_datamodule):
         def __init__(self, *args, **kwargs):
             recorded["drop_last"] = kwargs.get("drop_last")
+            recorded["shuffle_train"] = kwargs.get("shuffle_train")
             super().__init__(*args, **kwargs)
 
     df = AirPassengersPanel[["unique_id", "ds", "y"]]
+    loader_kwargs = {"drop_last": explicit, "shuffle": explicit, "pin_memory": False}
     model = MLP(
         h=12,
         input_size=24,
         max_steps=2,
-        drop_last_loader=not explicit_drop_last,
-        dataloader_kwargs={"drop_last": explicit_drop_last, "pin_memory": False},
+        val_check_steps=1,
+        drop_last_loader=not explicit,
+        dataloader_kwargs=dict(loader_kwargs),
         enable_progress_bar=False,
         logger=False,
     )
     nf = NeuralForecast(models=[model], freq="ME")
-    with patch.object(
-        _base_model, "TimeSeriesDataModule", _RecordingDataModule, create=True
-    ):
-        nf.fit(df)
+    with patch.object(_base_model, "TimeSeriesDataModule", _RecordingDataModule):
+        nf.fit(df, val_size=12)
 
     # `NeuralForecast` fits a copy, so assert on the fitted model, not on `model`.
-    assert nf.models[0].dataloader_kwargs == {
-        "drop_last": explicit_drop_last,
-        "pin_memory": False,
-    }
+    assert nf.models[0].dataloader_kwargs == loader_kwargs
+    assert nf.models[0].valid_trajectories
     # and pin the direction of the override on the loader the model actually built
-    assert recorded["drop_last"] is explicit_drop_last
+    assert recorded == {"drop_last": explicit, "shuffle_train": explicit}
 
 
 @pytest.mark.parametrize("model,expected_error", [

@@ -976,9 +976,10 @@ class BaseModel(pl.LightningModule):
         else:
             datamodule_constructor = _DistributedTimeSeriesDataModule
 
-        # An explicit dataloader_kwargs["drop_last"] overrides drop_last_loader.
+        # Explicit dataloader_kwargs override drop_last_loader and shuffle_train.
         dataloader_kwargs = dict(self.dataloader_kwargs or {})
         drop_last = dataloader_kwargs.pop("drop_last", self.drop_last_loader)
+        shuffle_train = dataloader_kwargs.pop("shuffle", shuffle_train)
         datamodule = datamodule_constructor(
             dataset=dataset,
             batch_size=batch_size,
