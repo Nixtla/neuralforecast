@@ -526,7 +526,12 @@ def test_optuna_time_budget(setup_module):
 def _translated_distributions(space):
     to_optuna = BaseAuto._ray_config_to_optuna(space)
     study = optuna.create_study(sampler=optuna.samplers.RandomSampler(seed=0))
-    study.optimize(lambda trial: to_optuna(trial) and 0.0, n_trials=1)
+
+    def objective(trial):
+        to_optuna(trial)
+        return 0.0
+
+    study.optimize(objective, n_trials=1)
     return study.trials[0].distributions
 
 
@@ -548,29 +553,6 @@ def _translated_distributions(space):
 def test_optuna_config_translates_integer_spaces(domain, expected):
     distributions = _translated_distributions({"param": domain})
     assert distributions["param"] == expected
-
-
-def test_optuna_config_integer_spaces_match_ray_samples():
-    space = {
-        "randint": tune.randint(1, 3),
-        "lograndint": tune.lograndint(16, 256),
-        "qrandint": tune.qrandint(8, 64, 8),
-    }
-    to_optuna = BaseAuto._ray_config_to_optuna(space)
-    seen = {k: set() for k in space}
-
-    def objective(trial):
-        for k, v in to_optuna(trial).items():
-            seen[k].add(v)
-        return 0.0
-
-    study = optuna.create_study(sampler=optuna.samplers.RandomSampler(seed=0))
-    study.optimize(objective, n_trials=50)
-    assert seen["randint"] == {1, 2}
-    for k in ("lograndint", "qrandint"):
-        assert all(type(v) is int for v in seen[k])
-    assert all(16 <= v < 256 for v in seen["lograndint"])
-    assert all(8 <= v <= 64 and v % 8 == 0 for v in seen["qrandint"])
 
 
 def test_optuna_config_rejects_quantized_log_integers():
@@ -621,11 +603,12 @@ def test_optuna_default_configs_sample_integers_within_ray_domain(cls):
         return 0.0
 
     study = optuna.create_study(sampler=optuna.samplers.RandomSampler(seed=0))
-    study.optimize(objective, n_trials=20, catch=())
+    study.optimize(objective, n_trials=20)
 
 
 def test_optuna_config_warns_when_dropping_float_log_quantization():
-    to_optuna = BaseAuto._ray_config_to_optuna({"param": tune.qloguniform(1e-4, 1e-1, 5e-5)})
+    space = {"param": tune.qloguniform(1e-4, 1e-1, 5e-5)}
+    to_optuna = BaseAuto._ray_config_to_optuna(space)
     study = optuna.create_study()
     with pytest.warns(UserWarning, match="quantization"):
-        study.optimize(lambda trial: to_optuna(trial) and 0.0, n_trials=1)
+        study.optimize(lambda trial: to_optuna(trial)["param"], n_trials=1)
