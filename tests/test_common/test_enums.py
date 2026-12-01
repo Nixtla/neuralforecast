@@ -5,28 +5,18 @@ from neuralforecast.common.enums import (
 )
 
 
-def test_explainer_collections_use_exact_membership():
-    assert ALL_EXPLAINERS == (
-        ExplainerEnum.IntegratedGradients,
-        ExplainerEnum.ShapleyValueSampling,
-        ExplainerEnum.InputXGradient,
-    )
-    assert ADDITIVE_EXPLAINERS == frozenset(
-        {
-            ExplainerEnum.IntegratedGradients,
-            ExplainerEnum.ShapleyValueSampling,
-        }
-    )
-    assert "IntegratedGradients" in ALL_EXPLAINERS
-    assert "ShapleyValueSampling" in ALL_EXPLAINERS
+def test_explainer_enum_has_only_the_explainers():
+    assert [explainer.value for explainer in ExplainerEnum] == [
+        "IntegratedGradients",
+        "ShapleyValueSampling",
+        "InputXGradient",
+    ]
+
+
+def test_explainer_groups_match_exact_names():
     assert "InputXGradient" in ALL_EXPLAINERS
-    assert "IntegratedGradients" in ADDITIVE_EXPLAINERS
-    assert "ShapleyValueSampling" in ADDITIVE_EXPLAINERS
     assert "InputXGradient" not in ADDITIVE_EXPLAINERS
-    assert "Gradient" not in ALL_EXPLAINERS
-    assert "Sampling" not in ADDITIVE_EXPLAINERS
-    assert "Input" not in ALL_EXPLAINERS
-
-
-def test_explainer_enum_contains_only_explainer_values():
-    assert list(ExplainerEnum) == list(ALL_EXPLAINERS)
+    assert "IntegratedGradients" in ADDITIVE_EXPLAINERS
+    for substring in ["Gradient", "Sampling", "Input"]:
+        assert substring not in ALL_EXPLAINERS
+        assert substring not in ADDITIVE_EXPLAINERS

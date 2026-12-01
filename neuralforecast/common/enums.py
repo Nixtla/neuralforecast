@@ -13,7 +13,10 @@ class ExplainerEnum(str, Enum):
     InputXGradient = "InputXGradient"
 
 
+ALL_EXPLAINERS = tuple(explainer.value for explainer in ExplainerEnum)
 ADDITIVE_EXPLAINERS = frozenset(
-    {ExplainerEnum.IntegratedGradients, ExplainerEnum.ShapleyValueSampling}
+    {
+        ExplainerEnum.IntegratedGradients.value,
+        ExplainerEnum.ShapleyValueSampling.value,
+    }
 )
-ALL_EXPLAINERS = tuple(ExplainerEnum)
