@@ -1215,15 +1215,18 @@ class NeuralForecast:
 
         return futr_exog | set(hist_exog)
 
-    def _get_model_names(self, add_level=False) -> List[str]:
-        names: List[str] = []
+    def _models_with_names(self):
         count_names = {"model": 0}
         for model in self.models:
             model_name = repr(model)
             count_names[model_name] = count_names.get(model_name, -1) + 1
             if count_names[model_name] > 0:
                 model_name += str(count_names[model_name])
+            yield model, model_name
 
+    def _get_model_names(self, add_level=False) -> List[str]:
+        names: List[str] = []
+        for model, model_name in self._models_with_names():
             if add_level and (
                 model.loss.outputsize_multiplier > 1
                 or isinstance(model.loss, (IQLoss, HuberIQLoss))
@@ -1419,21 +1422,8 @@ class NeuralForecast:
         else:
             h = self.h
 
-        quantiles_ = None
-        level_ = None
-        has_level = False
-        if level is not None:
-            has_level = True
-            if quantiles is not None:
-                raise ValueError("You can't set both level and quantiles.")
-            level_ = sorted(list(set(level)))
-            quantiles_ = level_to_quantiles(level_)
-
-        if quantiles is not None:
-            if level is not None:
-                raise ValueError("You can't set both level and quantiles.")
-            quantiles_ = sorted(list(set(quantiles)))
-            level_ = quantiles_to_level(quantiles_)
+        quantiles_, level_ = self._prediction_quantiles(level, quantiles)
+        has_level = level is not None
 
         needed_futr_exog = self._get_needed_futr_exog()
         if needed_futr_exog:
@@ -2278,6 +2268,8 @@ class NeuralForecast:
         time_col: str,
         target_col: str,
         h: int,
+        level: Optional[List[Union[int, float]]] = None,
+        quantiles: Optional[List[float]] = None,
         **data_kwargs,
     ) -> DataFrame:
         if (df is None) and not (hasattr(self, "dataset")):
@@ -2365,7 +2357,9 @@ class NeuralForecast:
             fcsts_df = ufp.sort(fcsts_df, [id_col, "cutoff", time_col])
 
             fcsts_list: List = []
-            for model in self.models:
+            cols = []
+            quantiles_, level_ = self._prediction_quantiles(level, quantiles)
+            for model, model_name in self._models_with_names():
                 if self._add_level and (
                     model.loss.outputsize_multiplier > 1
                     or isinstance(model.loss, (IQLoss, HuberIQLoss))
@@ -2373,24 +2367,30 @@ class NeuralForecast:
                     continue
 
                 if use_fitted:
-                    _saved_model_test_size = model.get_test_size()
+                    old_test_size = model.get_test_size()
                     model.set_test_size(test_size)
-                    try:
-                        model_fcsts = model.predict(
-                            self.dataset, step_size=step_size, h=h, **data_kwargs
-                        )
-                    finally:
-                        model.set_test_size(_saved_model_test_size)
                 else:
                     model.fit(
                         dataset=self.dataset,
                         val_size=val_size,
                         test_size=test_size,
                     )
-                    model_fcsts = model.predict(
-                        self.dataset, step_size=step_size, h=h, **data_kwargs
+                try:
+                    model_fcsts, model_cols = self._model_forecasts(
+                        model,
+                        model_name,
+                        quantiles_,
+                        level_,
+                        n_series=len(self.uids),
+                        dataset=self.dataset,
+                        step_size=step_size,
+                        h=h,
+                        **data_kwargs,
                     )
-                # Append predictions in memory placeholder
+                finally:
+                    if use_fitted:
+                        model.set_test_size(old_test_size)
+                cols.extend(model_cols)
                 fcsts_list.append(model_fcsts)
 
             fcsts = np.concatenate(fcsts_list, axis=-1)
@@ -2421,7 +2421,6 @@ class NeuralForecast:
             self._fitted = True
 
             # Add predictions to forecasts DataFrame
-            cols = self._get_model_names(add_level=self._add_level)
             if isinstance(self.uids, pl_Series):
                 fcsts = pl_DataFrame(dict(zip(cols, fcsts.T)))
             else:
@@ -2622,6 +2621,8 @@ class NeuralForecast:
                 time_col=time_col,
                 target_col=target_col,
                 h=h,
+                level=level,
+                quantiles=quantiles,
                 **data_kwargs,
             )
         if df is None:
@@ -3182,104 +3183,83 @@ class NeuralForecast:
     ) -> np.array:
         fcsts_list: List = []
         cols = []
-        count_names = {"model": 0}
-        for model in self.models:
-            model_name = repr(model)
-            count_names[model_name] = count_names.get(model_name, -1) + 1
-            if count_names[model_name] > 0:
-                model_name += str(count_names[model_name])
-
+        for model, model_name in self._models_with_names():
             old_test_size = model.get_test_size()
-            model.set_test_size(
-                h if h is not None else self.h
-            )  # To predict h steps ahead
-
-            # Predict for every quantile or level if requested and the loss function supports it
-            # case 1: DistributionLoss and MixtureLosses
-            if (
-                quantiles_ is not None
-                and not isinstance(model.loss, (IQLoss, HuberIQLoss))
-                and hasattr(model.loss, "update_quantile")
-                and callable(model.loss.update_quantile)
-            ):
-                model_fcsts = model.predict(
-                    dataset=dataset, quantiles=quantiles_, h=h, **data_kwargs
-                )
-                fcsts_list.append(model_fcsts)
-                col_names = []
-                for i, quantile in enumerate(quantiles_):
-                    col_name = self._get_column_name(model_name, quantile, has_level)
-                    if i == 0:
-                        col_names.extend([f"{model_name}", col_name])
-                    else:
-                        col_names.extend([col_name])
-                if hasattr(model.loss, "return_params") and model.loss.return_params:
-                    cols.extend(
-                        col_names
-                        + [
-                            model_name + param_name
-                            for param_name in model.loss.param_names
-                        ]
-                    )
-                else:
-                    cols.extend(col_names)
-            # case 2: IQLoss
-            elif quantiles_ is not None and isinstance(
-                model.loss, (IQLoss, HuberIQLoss)
-            ):
-                # Predict each requested level directly. IQLoss levels can
-                # cross, so uncross_quantiles sorts them across levels
-                fcsts_list_iqloss = []
-                for quantile in quantiles_:
-                    model_fcsts = model.predict(
-                        dataset=dataset, quantiles=[quantile], h=h, **data_kwargs
-                    )
-                    fcsts_list_iqloss.append(model_fcsts)
-                model_fcsts = uncross_quantiles(
-                    np.concatenate(fcsts_list_iqloss, axis=-1), quantiles_
-                )
-                fcsts_list.append(model_fcsts)
-
-                # Get the right column names
-                col_names = []
-                for i, quantile in enumerate(quantiles_):
-                    col_name = self._get_column_name(model_name, quantile, has_level)
-                    col_names.extend([col_name])
-                cols.extend(col_names)
-            # case 3: PointLoss via prediction intervals
-            elif quantiles_ is not None and model.loss.outputsize_multiplier == 1:
-                if self.prediction_intervals is None:
-                    raise AttributeError(
-                        f"You have trained {model_name} with loss={type(model.loss).__name__}(). \n"
-                        " You then must set `prediction_intervals` during fit to use level or quantiles during predict."
-                    )
-                model_fcsts = model.predict(
-                    dataset=dataset, quantiles=quantiles_, h=h, **data_kwargs
-                )
-                prediction_interval_method = get_prediction_interval_method(
-                    self.prediction_intervals.method
-                )
-                fcsts_with_intervals, out_cols = prediction_interval_method(
-                    model_fcsts,
-                    self._cs_df,
-                    model=model_name,
-                    level=level_ if has_level else None,
-                    cs_n_windows=self.prediction_intervals.n_windows,
+            model.set_test_size(h if h is not None else self.h)
+            try:
+                model_fcsts, model_cols = self._model_forecasts(
+                    model,
+                    model_name,
+                    quantiles_,
+                    level_ if has_level else None,
                     n_series=len(uids),
-                    horizon=self.h,
-                    quantiles=quantiles_ if not has_level else None,
+                    prediction_intervals=getattr(self, "prediction_intervals", None),
+                    dataset=dataset,
+                    h=h,
+                    **data_kwargs,
                 )
-                fcsts_list.append(fcsts_with_intervals)
-                cols.extend([model_name] + out_cols)
-            # base case: quantiles or levels are not supported or provided as arguments
-            else:
-                model_fcsts = model.predict(dataset=dataset, h=h, **data_kwargs)
-                fcsts_list.append(model_fcsts)
-                cols.extend(model_name + n for n in model.loss.output_names)
-            model.set_test_size(old_test_size)  # Set back to original value
-        fcsts = np.concatenate(fcsts_list, axis=-1)
+            finally:
+                model.set_test_size(old_test_size)
+            fcsts_list.append(model_fcsts)
+            cols.extend(model_cols)
+        return np.concatenate(fcsts_list, axis=-1), cols
 
-        return fcsts, cols
+    @staticmethod
+    def _prediction_quantiles(level, quantiles):
+        if level is not None:
+            if quantiles is not None:
+                raise ValueError("You can't set both level and quantiles.")
+            level = sorted(set(level))
+            return level_to_quantiles(level), level
+        if quantiles is not None:
+            return sorted(set(quantiles)), None
+        return None, None
+
+    def _model_forecasts(
+        self, model, model_name, quantiles, level, *, n_series,
+        prediction_intervals=None, **predict_kwargs,
+    ):
+        has_level = level is not None
+        if quantiles is not None and isinstance(model.loss, (IQLoss, HuberIQLoss)):
+            # Implicit quantile models predict one level per forward pass.
+            forecasts = [
+                model.predict(quantiles=[q], **predict_kwargs) for q in quantiles
+            ]
+            cols = [self._get_column_name(model_name, q, has_level) for q in quantiles]
+            return uncross_quantiles(np.concatenate(forecasts, axis=-1), quantiles), cols
+
+        if quantiles is not None and callable(getattr(model.loss, "update_quantile", None)):
+            forecasts = model.predict(quantiles=quantiles, **predict_kwargs)
+            cols = [model_name] + [
+                self._get_column_name(model_name, q, has_level) for q in quantiles
+            ]
+            if getattr(model.loss, "return_params", False):
+                cols.extend(model_name + name for name in model.loss.param_names)
+            return forecasts, cols
+
+        if quantiles is not None and model.loss.outputsize_multiplier == 1:
+            if prediction_intervals is None:
+                raise AttributeError(
+                    f"You have trained {model_name} with loss={type(model.loss).__name__}(). \n"
+                    " You then must set `prediction_intervals` during fit to use level or quantiles during predict."
+                )
+            forecasts = model.predict(quantiles=quantiles, **predict_kwargs)
+            interval_method = get_prediction_interval_method(prediction_intervals.method)
+            forecasts, cols = interval_method(
+                forecasts,
+                self._cs_df,
+                model=model_name,
+                level=level if has_level else None,
+                cs_n_windows=prediction_intervals.n_windows,
+                n_series=n_series,
+                horizon=self.h,
+                quantiles=quantiles if not has_level else None,
+            )
+            return forecasts, [model_name] + cols
+
+        return model.predict(**predict_kwargs), [
+            model_name + name for name in model.loss.output_names
+        ]
 
     @staticmethod
     def _get_column_name(model_name, quantile, has_level) -> str:

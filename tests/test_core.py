@@ -2559,6 +2559,36 @@ def test_predict_level_column_names(setup_airplane_data, loss, level, expected):
     assert interval_cols == [f"NHITS-{name}" for name in expected]
 
 
+@pytest.mark.parametrize(
+    "request_kwargs, interval_cols",
+    [
+        ({"level": [80.5]}, ["MLP-lo-80.5", "MLP-hi-80.5"]),
+        ({"quantiles": [0.9, 0.1, 0.1]}, ["MLP_ql0.1", "MLP_ql0.9"]),
+    ],
+)
+def test_cross_validation_requested_quantiles(
+    setup_airplane_data, request_kwargs, interval_cols
+):
+    train_df, _ = setup_airplane_data
+    df = train_df[["unique_id", "ds", "y"]]
+    model = MLP(
+        h=4,
+        input_size=8,
+        hidden_size=8,
+        max_steps=1,
+        loss=DistributionLoss("Normal", return_params=True),
+    )
+    expected = ["MLP", *interval_cols, "MLP-loc", "MLP-scale"]
+    for refit in (True, False):
+        nf = NeuralForecast(models=[model], freq="ME")
+        cv = nf.cross_validation(
+            df, n_windows=2, step_size=2, refit=refit, **request_kwargs
+        )
+        assert [col for col in cv if col.startswith("MLP")] == expected
+        assert len(cv) == df.unique_id.nunique() * 2 * model.h
+        assert (cv[interval_cols[0]] <= cv[interval_cols[1]]).all()
+
+
 def test_insample_and_cross_validation_keep_non_integer_levels(setup_airplane_data):
     AirPassengersPanel_train, _ = setup_airplane_data
     df = AirPassengersPanel_train[["unique_id", "ds", "y"]]
