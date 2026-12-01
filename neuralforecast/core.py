@@ -2,6 +2,7 @@ __all__ = ['NeuralForecast']
 
 
 import functools
+import inspect
 import io
 import json
 import os
@@ -2024,6 +2025,7 @@ class NeuralForecast:
         engine=None,
         level: Optional[List[Union[int, float]]] = None,
         quantiles: Optional[List[float]] = None,
+        explainer_kwargs: Optional[dict] = None,
         **data_kwargs,
     ):
         """(BETA) - Explain with core.NeuralForecast.
@@ -2045,6 +2047,7 @@ class NeuralForecast:
             engine (spark session): Distributed engine for inference. Only used if df is a spark dataframe or if fit was called on a spark dataframe.
             level (list of ints or floats, optional): Confidence levels between 0 and 100.
             quantiles (list of floats, optional): Alternative to level, target quantiles to predict.
+            explainer_kwargs (dict, optional): Keyword arguments passed to the selected Captum explainer's `attribute` method. For example, use `n_steps` or `internal_batch_size` with `IntegratedGradients`, and `perturbations_per_eval` or `n_samples` with `ShapleyValueSampling`. The keys `inputs`, `baselines`, `target`, `additional_forward_args`, `return_convergence_delta`, and `feature_mask` are reserved because NeuralForecast builds the inputs itself and relies on Captum's defaults for zero baselines, one scalar output per call, and attributions-only returns.
             data_kwargs (kwargs): Extra arguments to be passed to the dataset within each model.
 
         Returns:
@@ -2052,6 +2055,13 @@ class NeuralForecast:
             predictions for all fitted `models`.
             explanations (dict): Dictionary of explanations for the predictions.
         """
+        if explainer_kwargs is None:
+            explainer_kwargs = {}
+        elif not isinstance(explainer_kwargs, dict):
+            raise TypeError("explainer_kwargs must be a dict or None.")
+        else:
+            explainer_kwargs = explainer_kwargs.copy()
+
         warnings.warn("This function is beta and subject to change.")
 
         if h is None:
@@ -2080,6 +2090,44 @@ class NeuralForecast:
             raise ValueError(
                 f"Explainer {explainer} is not supported. Supported explainers are: {all_explainers}."
             )
+
+        reserved_keys = {
+            "inputs",
+            "baselines",
+            "target",
+            "additional_forward_args",
+            "return_convergence_delta",
+            "feature_mask",
+        }
+        provided_reserved_keys = sorted(reserved_keys.intersection(explainer_kwargs))
+        if provided_reserved_keys:
+            raise ValueError(
+                f"The explainer_kwargs keys {provided_reserved_keys} are reserved because NeuralForecast builds the inputs itself and relies on Captum's defaults."
+            )
+
+        explainer_class = captum.attr.__dict__[explainer]
+        attribute_parameters = inspect.signature(
+            explainer_class.attribute
+        ).parameters.values()
+        accepts_var_kwargs = any(
+            parameter.kind == inspect.Parameter.VAR_KEYWORD
+            for parameter in attribute_parameters
+        )
+        accepted_keys = {
+            parameter.name
+            for parameter in attribute_parameters
+            if parameter.kind
+            in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        } - reserved_keys - {"self"}
+        if not accepts_var_kwargs:
+            unknown_keys = sorted(
+                set(explainer_kwargs) - accepted_keys, key=lambda key: str(key)
+            )
+            if unknown_keys:
+                raise ValueError(
+                    f"Unknown explainer_kwargs for {explainer_class.__name__}: {unknown_keys}. "
+                    f"Accepted keys are: {sorted(accepted_keys)}."
+                )
 
         models_to_explain = []
         skipped_models = []
@@ -2194,7 +2242,8 @@ class NeuralForecast:
         self.models = models_to_explain
 
         explainer_config = {
-            "explainer": captum.attr.__dict__[explainer],
+            "explainer": explainer_class,
+            "explainer_kwargs": explainer_kwargs,
             "horizons": horizons,
             "output_index": outputs,
             "series": series,
