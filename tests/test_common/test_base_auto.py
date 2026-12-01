@@ -580,6 +580,13 @@ def test_optuna_config_rejects_quantized_log_integers():
         study.optimize(to_optuna, n_trials=1)
 
 
+def test_optuna_config_rejects_unsupported_quantized_floats():
+    to_optuna = BaseAuto._ray_config_to_optuna({"param": tune.qrandn(0, 1, 0.5)})
+    study = optuna.create_study()
+    with pytest.raises(ValueError, match="quantized _Normal floats"):
+        study.optimize(to_optuna, n_trials=1)
+
+
 def _auto_classes():
     import neuralforecast.auto as auto
 

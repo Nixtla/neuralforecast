@@ -489,6 +489,12 @@ class BaseAuto(pl.LightningModule):
                             sampler.get_sampler(), tune.search.sample.Float._Uniform
                         ):
                             v = trial.suggest_float(k, v.lower, v.upper, step=sampler.q)
+                        else:
+                            raise ValueError(
+                                f"Couldn't translate {k!r} to optuna: quantized "
+                                f"{type(sampler.get_sampler()).__name__} floats "
+                                "aren't supported."
+                            )
                     else:
                         raise ValueError(f"Couldn't translate {type(v)} to optuna.")
                 out[k] = v
