@@ -1813,7 +1813,9 @@ class NeuralForecast:
         Returns:
             pandas or polars DataFrame: Long-format DataFrame with columns
                 [``unique_id``, ``ds``, ``sample_id``, model_1, model_2, ...].
-                Contains ``n_series * n_paths * H`` rows.
+                Contains ``n_series * n_paths * H`` rows. String IDs in pandas
+                outputs are categorical, and float32 quantile forecasts produce
+                float32 samples.
         """
         if not self._fitted:
             raise Exception("You must fit the model before simulating.")
@@ -1986,28 +1988,24 @@ class NeuralForecast:
             model_names.append(model_name)
             model_samples.append(samples)
 
-        # Build long-format DataFrame: tile fcsts_df (unique_id, ds) n_paths times
-        use_polars = isinstance(fcsts_df, pl_DataFrame)
-        if use_polars:
-            base_df = fcsts_df.to_pandas()
+        # Each path repeats the same ordered series and time columns.
+        if isinstance(fcsts_df, pd.DataFrame):
+            if pd.api.types.is_string_dtype(fcsts_df[self.id_col]):
+                fcsts_df = fcsts_df.astype({self.id_col: "category"})
+            tiled = pd.concat([fcsts_df] * n_paths, ignore_index=True)
         else:
-            base_df = fcsts_df
-
-        n_rows = len(base_df)
-        tiled = base_df.iloc[np.tile(np.arange(n_rows), n_paths)].reset_index(
-            drop=True
+            tiled = ufp.vertical_concat([fcsts_df] * n_paths, match_categories=False)
+        tiled = ufp.assign_columns(
+            tiled, "sample_id", np.repeat(np.arange(n_paths), len(fcsts_df))
         )
-        tiled["sample_id"] = np.repeat(np.arange(n_paths), n_rows)
 
         # Flatten each model's samples to match tiled row order:
         # tiled: sample_id=0 (all series × H), sample_id=1 (all series × H), ...
         for name, samples in zip(model_names, model_samples):
             # samples: (n_series, n_paths, H) → (n_paths, n_series, H) → flat
-            tiled[name] = samples.transpose(1, 0, 2).reshape(-1)
-
-        if use_polars:
-            import polars as pl_mod
-            return pl_mod.from_pandas(tiled)
+            tiled = ufp.assign_columns(
+                tiled, name, samples.transpose(1, 0, 2).reshape(-1)
+            )
         return tiled
 
     def explain(
