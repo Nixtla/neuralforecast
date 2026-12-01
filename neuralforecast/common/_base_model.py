@@ -35,7 +35,7 @@ from neuralforecast._serialization import (
     registered_classes,
     save_tensors,
 )
-from neuralforecast.common.enums import ExplainerEnum
+from neuralforecast.common.enums import ADDITIVE_EXPLAINERS
 from neuralforecast.tsdataset import (
     BaseTimeSeriesDataset,
     TimeSeriesDataModule,
@@ -2828,9 +2828,13 @@ class BaseModel(pl.LightningModule):
         return fcsts
 
     def _predict_with_trainer(self, trainer, datamodule):
+        # Lightning doesn't restore train mode if predict raises, and doesn't force
+        # it at the start of the next fit.
+        was_training = self.training
         try:
             return trainer.predict(self, datamodule=datamodule)
         finally:
+            self.train(was_training)
             self.n_predicts = 1
             self.h = self.horizon_backup
             self.predict_horizon = self.horizon_backup
@@ -2995,6 +2999,7 @@ class BaseModel(pl.LightningModule):
 
         self.predict_step_size = step_size
         self.decompose_forecast = True
+        was_training = self.training
         try:
             datamodule = TimeSeriesDataModule(
                 dataset=dataset,
@@ -3008,6 +3013,7 @@ class BaseModel(pl.LightningModule):
         finally:
             # Forecast mode again even when predict raises.
             self.decompose_forecast = False
+            self.train(was_training)
 
     def _predict_step_wrapper(
         self,
@@ -3410,9 +3416,7 @@ class BaseModel(pl.LightningModule):
 
         explainer_class = self.explainer_config["explainer"]
         explainer_name = explainer_class.__name__ if hasattr(explainer_class, '__name__') else str(explainer_class)
-        additive_explainers = ExplainerEnum.AdditiveExplainers
-
-        if explainer_name in additive_explainers:
+        if explainer_name in ADDITIVE_EXPLAINERS:
             baseline_stat_exog = stat_exog * 0 if stat_exog is not None else None
             if self.RECURRENT:
                 baseline_predictions = self._predict_step_recurrent_batch(

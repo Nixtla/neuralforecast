@@ -2684,6 +2684,45 @@ def test_explainability_validates_explainer_kwargs(
         nf.explain(explainer_kwargs=explainer_kwargs, verbose=False)
 
 
+@pytest.fixture(scope="module")
+def explain_validation_nf():
+    # explain() skips distribution losses, so validation is all that runs
+    return NeuralForecast(
+        models=[MLP(h=2, input_size=4, loss=DistributionLoss("Normal"))],
+        freq="D",
+    )
+
+
+@pytest.mark.parametrize("explainer", [e.value for e in ExplainerEnum])
+def test_explain_accepts_supported_explainers(explainer, explain_validation_nf):
+    with pytest.raises(ValueError, match="No models support explanations"):
+        explain_validation_nf.explain(explainer=explainer)
+
+
+@pytest.mark.parametrize("explainer", ["Saliency", "Lime"])
+def test_explain_rejects_unsupported_explainers(explainer, explain_validation_nf):
+    with pytest.raises(ValueError) as exc_info:
+        explain_validation_nf.explain(explainer=explainer)
+
+    assert str(exc_info.value) == (
+        f"Explainer {explainer} is not supported. Supported explainers are: "
+        "IntegratedGradients, ShapleyValueSampling, InputXGradient."
+    )
+
+
+def test_explain_recurrent_model_error_names_the_explainer():
+    nf = NeuralForecast(
+        models=[RNN(h=2, input_size=4, recurrent=True)],
+        freq="D",
+    )
+
+    with pytest.raises(ValueError) as exc_info:
+        nf.explain(explainer="IntegratedGradients")
+
+    assert "IntegratedGradients is not compatible" in str(exc_info.value)
+    assert "ExplainerEnum" not in str(exc_info.value)
+
+
 @pytest.mark.parametrize("explainer", [ExplainerEnum.IntegratedGradients, ExplainerEnum.InputXGradient])
 @pytest.mark.parametrize("use_polars", [True, False])
 @pytest.mark.parametrize("horizons", [list(range(12)), [0, 5]])
