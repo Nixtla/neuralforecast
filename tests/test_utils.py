@@ -9,6 +9,7 @@ from neuralforecast.utils import (
     DayOfYear,
     PredictionIntervals,
     WeekOfYear,
+    _format_level,
     augment_calendar_df,
     level_to_quantiles,
     quantiles_to_level,
@@ -25,6 +26,23 @@ def test_level_to_quantiles():
 
     assert quantiles == quantiles_base
     assert level == level_base
+
+
+@pytest.mark.parametrize(
+    "level, expected",
+    [
+        (80, 80),
+        (95.0, 95),
+        (97.5, 97.5),
+        (np.float32(99.9), 99.9),
+        (100 - 200 * 0.1, 80),
+        (100 - 200 * 0.0005, 99.9),
+    ],
+)
+def test_format_level(level, expected):
+    formatted = _format_level(level)
+    assert formatted == expected
+    assert type(formatted) is type(expected)
 
 
 @pytest.mark.parametrize("step_size", [0, -1])
@@ -66,6 +84,35 @@ def test_augment_calendar_df_weekly():
     out, cols = augment_calendar_df(df, freq="W")
     assert cols == ["monthday", "yearweek"]
     np.testing.assert_allclose(out["yearweek"], np.arange(4) / 52.0 - 0.5)
+
+
+def _calendar_df():
+    return pd.DataFrame(
+        {
+            "unique_id": "a",
+            "ds": pd.date_range("2024-01-01", periods=3, freq="D"),
+            "y": range(3),
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "make_index",
+    [
+        lambda df: pd.Index([10, 11, 12]),
+        lambda df: df.sample(frac=1, random_state=0).index,
+        lambda df: pd.Index([0, 0, 1]),
+        lambda df: pd.Index(["x", "y", "z"]),
+    ],
+    ids=["offset", "shuffled", "duplicated", "string"],
+)
+def test_augment_calendar_df_non_range_index(make_index):
+    df = _calendar_df()
+    df.index = make_index(df)
+    out, cols = augment_calendar_df(df, freq="D")
+    expected, _ = augment_calendar_df(df.reset_index(drop=True), freq="D")
+    assert out.index.equals(df.index)
+    np.testing.assert_allclose(out[cols].to_numpy(), expected[cols].to_numpy())
 
 
 @pytest.mark.skipif(

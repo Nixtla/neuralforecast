@@ -13,6 +13,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from neuralforecast._serialization import _SerializableLoss
+from neuralforecast.utils import _format_level
 from torch.distributions import (
     AffineTransform,
     Bernoulli,
@@ -605,7 +606,9 @@ def level_to_outputs(level):
         level = unique_level
 
     qs = sum([[50 - l / 2, 50 + l / 2] for l in level], [])
-    output_names = sum([[f"-lo-{l}", f"-hi-{l}"] for l in level], [])
+    output_names = sum(
+        [[f"-lo-{_format_level(l)}", f"-hi-{_format_level(l)}"] for l in level], []
+    )
 
     sort_idx = np.argsort(qs)
     quantiles = np.array(qs)[sort_idx]
@@ -630,9 +633,9 @@ def quantiles_to_outputs(quantiles):
     output_names = []
     for q in quantiles:
         if q < 0.50:
-            output_names.append(f"-lo-{np.round(100-200*q,2)}")
+            output_names.append(f"-lo-{_format_level(100 - 200 * q)}")
         elif q > 0.50:
-            output_names.append(f"-hi-{np.round(100-200*(1-q),2)}")
+            output_names.append(f"-hi-{_format_level(100 - 200 * (1 - q))}")
         else:
             output_names.append("-median")
     return quantiles, output_names
@@ -1071,7 +1074,7 @@ class Tweedie(Distribution):
         validate_args (optional): Validation arguments. Defaults to None.
 
     Note:
-        sigma2: Tweedie variance. Currently fixed in 1.
+        sigma2: Tweedie dispersion. Currently fixed at 1.
 
     References:
         - Tweedie, M. C. K. (1984). An index which distinguishes between some important exponential families. Statistics: Applications and New Directions. Proceedings of the Indian Statistical Institute Golden Jubilee International Conference (Eds. J. K. Ghosh and J. Roy), pp. 579-604. Calcutta: Indian Statistical Institute.
@@ -1087,6 +1090,7 @@ class Tweedie(Distribution):
         # support = constraints.real
         self.log_mu = log_mu
         self.rho = rho
+        self.sigma2 = 1
         assert rho > 1 and rho < 2, f"rho={rho} parameter needs to be between (1,2)."
 
         batch_shape = log_mu.size()
@@ -1098,14 +1102,14 @@ class Tweedie(Distribution):
 
     @property
     def variance(self):
-        return torch.ones_line(self.log_mu)  # TODO need to be assigned
+        return self.sigma2 * self.mean.pow(self.rho)
 
     def sample(self, sample_shape=torch.Size()):
         shape = self._extended_shape(sample_shape)
         with torch.no_grad():
             mu = self.mean
             rho = self.rho * torch.ones_like(mu)
-            sigma2 = 1  # TODO
+            sigma2 = self.sigma2
 
             rate = est_lambda(mu, rho) / sigma2  # rate for poisson
             alpha = est_alpha(rho)  # alpha for Gamma distribution
@@ -1116,8 +1120,9 @@ class Tweedie(Distribution):
             alpha = alpha.expand(shape)
             beta = beta.expand(shape)
 
-            N = torch.poisson(rate) + 1e-5
-            gamma = Gamma(N * alpha, beta)
+            N = torch.poisson(rate)
+            # Zero-count draws are masked below, but Gamma still needs a valid shape.
+            gamma = Gamma(N.clamp_min(1) * alpha, beta)
             samples = gamma.sample()
             samples[N == 0] = 0
 
@@ -2162,6 +2167,24 @@ class DistributionLoss(_BaseLoss):
         return weighted_average(loss_values, weights=loss_weights)
 
 
+def _sample_mixture(distr: MixtureSameFamily, param_names, num_samples: int):
+    """Sample a MixtureSameFamily by drawing the component index first.
+
+    `MixtureSameFamily.sample` draws from every component and keeps one, so it
+    costs `n_components` draws per value. Drawing the index, gathering that
+    component's parameters and drawing once gives the same distribution.
+    """
+    components = distr.component_distribution
+    with torch.no_grad():
+        idx = distr.mixture_distribution.sample((num_samples,)).unsqueeze(-1)
+        params = {}
+        for name in param_names:
+            param = getattr(components, name)
+            param = param.expand(num_samples, *param.shape)
+            params[name] = torch.gather(param, -1, idx).squeeze(-1)
+        return type(components)(**params).sample()
+
+
 class PMM(_BaseLoss):
     r"""Poisson Mixture Mesh
 
@@ -2318,7 +2341,7 @@ class PMM(_BaseLoss):
 
         # Instantiate Scaled Decoupled Distribution
         distr = self.get_distribution(distr_args=distr_args)
-        samples = distr.sample(sample_shape=(num_samples,))
+        samples = _sample_mixture(distr, ("rate",), num_samples)
         samples = samples.permute(
             1, 2, 3, 0
         )  # [samples, B, H, N] -> [B, H, N, samples]
@@ -2553,7 +2576,7 @@ class GMM(_BaseLoss):
 
         # Instantiate Scaled Decoupled Distribution
         distr = self.get_distribution(distr_args=distr_args)
-        samples = distr.sample(sample_shape=(num_samples,))
+        samples = _sample_mixture(distr, ("loc", "scale"), num_samples)
         samples = samples.permute(
             1, 2, 3, 0
         )  # [samples, B, H, N] -> [B, H, N, samples]
@@ -2728,14 +2751,16 @@ class NBMM(_BaseLoss):
         else:
             mu, alpha = output
 
-        mu = F.softplus(mu) + 1e-8
         alpha = F.softplus(alpha) + 1e-8  # alpha = 1/total_counts
         if (loc is not None) and (scale is not None):
             if loc.ndim == 3:
                 loc = loc.unsqueeze(-1)
                 scale = scale.unsqueeze(-1)
-            mu *= loc
-            alpha /= loc + 1.0
+            # Anchor the raw output once, as PMM.scale_decouple does. The softplus
+            # below keeps mu positive and differentiable for any loc.
+            mu = mu * scale + loc
+            alpha = alpha / (scale + 1.0)
+        mu = F.softplus(mu) + 1e-8
 
         # mu = total_count * (probs/(1-probs))
         # => probs = mu / (total_count + mu)
@@ -2792,7 +2817,7 @@ class NBMM(_BaseLoss):
 
         # Instantiate Scaled Decoupled Distribution
         distr = self.get_distribution(distr_args=distr_args)
-        samples = distr.sample(sample_shape=(num_samples,))
+        samples = _sample_mixture(distr, ("total_count", "probs"), num_samples)
         samples = samples.permute(
             1, 2, 3, 0
         )  # [samples, B, H, N] -> [B, H, N, samples]
@@ -2927,7 +2952,7 @@ class TukeyLoss(BasePointLoss):
     ```math
     L_{c}(y_{\tau},\; \hat{y}_{\tau})
     =\begin{cases}{
-    \frac{c^{2}}{6}} \left[1-(\frac{y_{\tau}-\hat{y}_{\tau}}{c})^{2} \right]^{3}    \;\text{for } |y_{\tau}-\hat{y}_{\tau}|\leq c \\
+    \frac{c^{2}}{6}} \left[1-\left(1-(\frac{y_{\tau}-\hat{y}_{\tau}}{c})^{2}\right)^{3}\right]    \;\text{for } |y_{\tau}-\hat{y}_{\tau}|\leq c \\
     \frac{c^{2}}{6} \qquad \text{otherwise.}  \end{cases}
     ```
 
@@ -2937,7 +2962,7 @@ class TukeyLoss(BasePointLoss):
 
     Args:
         c (float, optional): Specifies the Tukey loss' threshold on which residuals are no longer considered. Defaults to 4.685.
-        normalize (bool, optional): Wether normalization is performed within Tukey loss' computation. Defaults to True.
+        normalize (bool, optional): Whether to divide residuals by the standard deviation of `y_insample`, separately for each window and series, so that `c` is measured in standard deviations of the input window. A constant input window leaves the residuals unscaled. Requires `y_insample`. Defaults to True.
 
     References:
         - [Beaton, A. E., and Tukey, J. W. (1974). "The Fitting of Power Series, Meaning Polynomials, Illustrated on Band-Spectroscopic Data."](https://www.jstor.org/stable/1267936)
@@ -2966,12 +2991,6 @@ class TukeyLoss(BasePointLoss):
 
         return y_hat
 
-    def masked_mean(self, x, mask, dim):
-        x_nan = x.masked_fill(mask < 1, float("nan"))
-        x_mean = x_nan.nanmean(dim=dim, keepdim=True)
-        x_mean = torch.nan_to_num(x_mean, nan=0.0)
-        return x_mean
-
     def __call__(
         self,
         y: torch.Tensor,
@@ -2983,6 +3002,7 @@ class TukeyLoss(BasePointLoss):
         Args:
             y (torch.Tensor): Actual values.
             y_hat (torch.Tensor): Predicted values.
+            y_insample (Union[torch.Tensor, None], optional): Input window values, used to normalize the residuals. Required when `normalize=True`. Defaults to None.
             mask (Union[torch.Tensor, None], optional): Specifies date stamps per serie to consider in loss. Defaults to None.
 
         Returns:
@@ -2991,23 +3011,40 @@ class TukeyLoss(BasePointLoss):
         if mask is None:
             mask = torch.ones_like(y_hat)
 
-        # We normalize the Tukey loss, to satisfy 4.685 normal outlier bounds
+        # Evaluate in at least float32 and return the input precision. In half
+        # precision the input-window statistics and the weighted sum overflow, and the
+        # polynomial's gradient cancels to the wrong size or sign just inside c.
+        dtype = torch.result_type(y, y_hat)
+        compute_dtype = torch.promote_types(dtype, torch.float32)
+        y, y_hat, mask = (x.to(compute_dtype) for x in (y, y_hat, mask))
+
+        # Measure residuals in input-window standard deviations, so c = 4.685 gives
+        # the usual normal outlier bound whatever the units and the horizon length.
         if self.normalize:
-            y_mean = self.masked_mean(x=y, mask=mask, dim=-1)
-            y_std = (
-                torch.sqrt(self.masked_mean(x=(y - y_mean) ** 2, mask=mask, dim=-1))
-                + 1e-2
-            )
+            if y_insample is None:
+                raise ValueError(
+                    "TukeyLoss(normalize=True) needs `y_insample` to scale the "
+                    "residuals. Pass it, or use `normalize=False`."
+                )
+            y_insample = y_insample.to(compute_dtype)
+            deviation = y_insample - y_insample.nanmean(dim=1, keepdim=True)
+            y_std = deviation.square().nanmean(dim=1, keepdim=True).sqrt()
+            y_std = torch.where(y_std > 0, y_std, 1.0)
         else:
             y_std = 1.0
-        delta_y = torch.abs(y - y_hat) / y_std
+        delta_y = torch.abs(torch.where(mask != 0, y - y_hat, 0.0)) / y_std
 
-        tukey_mask = torch.greater_equal(self.c * torch.ones_like(delta_y), delta_y)
-        tukey_loss = tukey_mask * mask * (1 - (delta_y / (self.c)) ** 2) ** 3 + (
-            1 - (tukey_mask * 1)
+        # Bound the polynomial before evaluating it, including for large outliers.
+        scaled_squared = (delta_y / self.c).clamp(max=1).square()
+        losses = (self.c**2 / 6) * scaled_squared * (
+            3 - 3 * scaled_squared + scaled_squared.square()
         )
-        tukey_loss = (self.c**2 / 6) * torch.mean(tukey_loss)
-        return tukey_loss
+        # An infinite residual means the prediction overflowed: keep it visible to
+        # the non-finite loss checks instead of reporting the saturated value.
+        losses = torch.where(torch.isinf(delta_y), delta_y, losses)
+        weights = self._compute_weights(y=y, mask=mask)
+        loss = _weighted_mean(losses=losses, weights=weights)
+        return loss.to(dtype if dtype.is_floating_point else compute_dtype)
 
 
 class HuberQLoss(BasePointLoss):

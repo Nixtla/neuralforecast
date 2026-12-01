@@ -10,6 +10,8 @@ from neuralforecast.losses.pytorch import (
     MASE,
     MQLoss,
     MSE,
+    GMM,
+    NBMM,
     PMM,
     RMSE,
     SMAPE,
@@ -19,6 +21,7 @@ from neuralforecast.losses.pytorch import (
     HuberIQLoss,
     IQLoss,
     QuantileLoss,
+    TukeyLoss,
     sCRPS,
     _divide_no_nan,
     _weighted_mean,
@@ -31,6 +34,7 @@ from neuralforecast.losses.pytorch import (
 def test_MQLoss_level():
     check = MQLoss(level=[80, 90])
     assert len(check.quantiles) == 5
+
 
 def test_MQLoss_quantiles():
     check = MQLoss(quantiles=[0.0100, 0.1000, 0.5, 0.9000, 0.9900])
@@ -56,6 +60,7 @@ def test_DistributionLoss_level():
     check = DistributionLoss(distribution="Normal", level=[80, 90])
     assert len(check.quantiles), 5
 
+
 def test_DistributionLoss_quantiles():
     check = DistributionLoss(
         distribution="Normal", quantiles=[0.0100, 0.1000, 0.5, 0.9000, 0.9900]
@@ -66,6 +71,7 @@ def test_DistributionLoss_quantiles():
         distribution="Normal", quantiles=[0.0100, 0.1000, 0.9000, 0.9900]
     )
     assert len(check.quantiles) == 4
+
 
 # Unit tests to check DistributionLoss' horizon weight
 def test_DistributionLoss_horizon_weight():
@@ -92,12 +98,116 @@ def test_PMM_level():
     check = PMM(n_components=2, level=[80, 90])
     assert len(check.quantiles) == 5
 
+
 def test_PMM_quantiles():
     check = PMM(n_components=2, quantiles=[0.0100, 0.1000, 0.5, 0.9000, 0.9900])
     assert len(check.quantiles) == 5
 
     check = PMM(n_components=2, quantiles=[0.0100, 0.1000, 0.9000, 0.9900])
     assert len(check.quantiles) == 4
+
+
+# Unit tests to check NBMM anchors its mean on loc and scale
+def _NBMM_distr_args(weighted, raw_mu, raw_alpha, loc, scale):
+    loss = NBMM(n_components=1, weighted=weighted)
+    raw = [raw_mu, raw_alpha] + ([0.0] if weighted else [])
+    out = torch.tensor(raw).repeat(1, 3, 1).requires_grad_()
+    distr_args = loss.scale_decouple(
+        loss.domain_map(out),
+        loc=torch.full((1, 3, 1), loc),
+        scale=torch.full((1, 3, 1), scale),
+    )
+    return loss, out, distr_args
+
+
+@pytest.mark.parametrize("weighted", [False, True])
+@pytest.mark.parametrize("scale", [1.0, 4.0])
+@pytest.mark.parametrize("loc", [100.0, 0.0, -5.0])
+def test_NBMM_mean_and_total_count_anchored_on_loc_and_scale(loc, scale, weighted):
+    raw_mu, raw_alpha = 3.0, 0.5
+    loss, out, distr_args = _NBMM_distr_args(weighted, raw_mu, raw_alpha, loc, scale)
+    distr = loss.get_distribution(distr_args)
+
+    softplus = torch.nn.functional.softplus
+    expected_mean = softplus(torch.tensor(raw_mu * scale + loc)).item()
+    expected_total_count = (
+        (softplus(torch.tensor(raw_alpha)) + 1e-8) / (scale + 1)
+    ) ** -1
+    total_count = distr_args[0]
+    assert distr.mean.flatten()[0].item() == pytest.approx(expected_mean, rel=1e-4)
+    assert total_count.flatten()[0].item() == pytest.approx(
+        expected_total_count.item(), rel=1e-5
+    )
+
+    # loc = 0 comes from the identity scaler, negative loc from a standard
+    # scaler on negative data; the mean must stay learnable in both cases.
+    y = torch.full((1, 3, 1), 50.0)
+    (grad,) = torch.autograd.grad(loss(y=y, distr_args=distr_args), out)
+    assert grad[0, 0, 0].item() != 0.0
+
+
+@pytest.mark.parametrize("weighted", [False, True])
+def test_NBMM_mean_has_no_floor(weighted):
+    loss, _, distr_args = _NBMM_distr_args(weighted, -30.0, 0.0, loc=0.0, scale=1.0)
+
+    assert loss.get_distribution(distr_args).mean.flatten()[0].item() < 1e-6
+
+
+# Unit tests to check the mixture losses sample from the mixture
+def _mixture_distr_args(loss_cls, weighted, B=4, h=6, seed=0):
+    torch.manual_seed(seed)
+    loss = loss_cls(n_components=3, weighted=weighted)
+    out = loss.domain_map(torch.randn(B, h, loss.outputsize_multiplier))
+    distr_args = loss.scale_decouple(
+        out, loc=torch.full((B, h, 1), 50.0), scale=torch.full((B, h, 1), 5.0)
+    )
+    return loss, distr_args
+
+
+@pytest.mark.parametrize("weighted", [False, True])
+@pytest.mark.parametrize("loss_cls", [PMM, GMM, NBMM])
+def test_mixture_sample_matches_mixture_moments(loss_cls, weighted):
+    B, h = 4, 6
+    loss, distr_args = _mixture_distr_args(loss_cls, weighted, B=B, h=h)
+    distr = loss.get_distribution(distr_args)
+    num_samples = 4000
+
+    torch.manual_seed(1)
+    samples, sample_mean, quants = loss.sample(distr_args, num_samples=num_samples)
+
+    assert samples.shape == (B, h, 1, num_samples)
+    assert sample_mean.shape == (B, h, 1, 1)
+    assert quants.shape == (B, h, 1, len(loss.quantiles))
+    mean, var = distr.mean, distr.variance
+    z = (samples.mean(-1) - mean) / (var / num_samples).sqrt()
+    assert z.abs().max() < 5
+    assert (samples.var(-1) / var).mean().item() == pytest.approx(1.0, abs=0.05)
+
+
+@pytest.mark.parametrize("loss_cls", [PMM, GMM, NBMM])
+def test_mixture_sample_picks_components_by_weight(loss_cls):
+    # Two components far apart, weighted 1:3. Every draw must come from one
+    # of them, and three quarters from the second.
+    shape = (2, 3, 1)
+    weights = torch.tensor([0.25, 0.75]).expand(*shape, 2)
+    if loss_cls is PMM:
+        distr_args = (torch.tensor([1.0, 1000.0]).expand(*shape, 2), weights)
+    elif loss_cls is GMM:
+        means = torch.tensor([0.0, 1000.0]).expand(*shape, 2)
+        distr_args = (means, torch.ones(*shape, 2), weights)
+    else:
+        # total_count 100, means 1 and 1000
+        probs = torch.tensor([1 / 101, 10 / 11]).expand(*shape, 2)
+        distr_args = (torch.full((*shape, 2), 100.0), probs, weights)
+    loss = loss_cls(n_components=2, weighted=True)
+
+    torch.manual_seed(0)
+    samples, _, _ = loss.sample(distr_args, num_samples=5000)
+
+    high = samples > 500
+    assert torch.all(torch.where(high, samples > 600, samples < 50))
+    assert high.float().mean().item() == pytest.approx(0.75, abs=0.02)
+
 
 # Unit tests
 # Check that default quantile is set to 0.5 at initialization
@@ -198,22 +308,23 @@ def test_fredf_alpha0_equals_mse():
     """When alpha=0, FreDF should reduce to pure time-domain MSE."""
     loss_fn = FreDF(alpha=0.0)
 
-    y     = torch.tensor([[[1.0], [2.0], [3.0]]])  # [1, 3, 1]
+    y = torch.tensor([[[1.0], [2.0], [3.0]]])  # [1, 3, 1]
     y_hat = torch.tensor([[[2.0], [2.0], [2.0]]])
 
     loss = loss_fn(y, y_hat)
 
     # MSE = mean((1-2)^2, (2-2)^2, (3-2)^2) = mean(1, 0, 1) = 2/3
     expected = torch.tensor(2.0 / 3.0)
-    assert torch.isclose(loss, expected, atol=1e-5), \
+    assert torch.isclose(loss, expected, atol=1e-5), (
         f"Expected {expected.item():.6f}, got {loss.item():.6f}"
+    )
 
 
 def test_fredf_alpha1_equals_freq_mae():
     """When alpha=1, FreDF should reduce to pure frequency-domain MAE."""
     loss_fn = FreDF(alpha=1.0)
 
-    y     = torch.tensor([[[1.0], [2.0], [3.0]]])  # [1, 3, 1]
+    y = torch.tensor([[[1.0], [2.0], [3.0]]])  # [1, 3, 1]
     y_hat = torch.tensor([[[2.0], [2.0], [2.0]]])
 
     loss = loss_fn(y, y_hat)
@@ -223,8 +334,9 @@ def test_fredf_alpha1_equals_freq_mae():
     # |diff|      = [0.0, 1.732]
     # MAE         = mean(0.0, 1.732) = 0.866
     expected = torch.tensor(0.866025)
-    assert torch.isclose(loss, expected, atol=1e-4), \
+    assert torch.isclose(loss, expected, atol=1e-4), (
         f"Expected {expected.item():.6f}, got {loss.item():.6f}"
+    )
 
 
 def test_fredf_perfect_forecast_zero_loss():
@@ -234,8 +346,9 @@ def test_fredf_perfect_forecast_zero_loss():
     for alpha in [0.0, 0.5, 1.0]:
         loss_fn = FreDF(alpha=alpha)
         loss = loss_fn(y, y)
-        assert torch.isclose(loss, torch.tensor(0.0), atol=1e-6), \
+        assert torch.isclose(loss, torch.tensor(0.0), atol=1e-6), (
             f"alpha={alpha}: expected 0.0, got {loss.item():.6f}"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -271,7 +384,15 @@ def test_divide_no_nan_no_nan_gradient_on_zero_denominator():
 
 
 @pytest.mark.parametrize(
-    "loss_cls", [MAE, MSE, RMSE, MAPE, lambda: QuantileLoss(q=0.5)]
+    "loss_cls",
+    [
+        MAE,
+        MSE,
+        RMSE,
+        MAPE,
+        lambda: QuantileLoss(q=0.5),
+        lambda: TukeyLoss(normalize=False),
+    ],
 )
 @pytest.mark.parametrize("bad_value", [float("inf"), float("-inf"), float("nan")])
 def test_losses_do_not_hide_diverged_predictions(loss_cls, bad_value):
