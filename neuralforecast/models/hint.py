@@ -228,7 +228,14 @@ class HINT:
         self.stat_exog_list = self.model.stat_exog_list
         return self
 
-    def predict(self, dataset, step_size=1, random_seed=None, **data_module_kwargs):
+    def predict(
+        self,
+        dataset,
+        step_size=1,
+        random_seed=None,
+        quantiles=None,
+        **data_module_kwargs,
+    ):
         """HINT.predict
 
         After fitting a base model on the entire hierarchical dataset.
@@ -239,6 +246,7 @@ class HINT:
             dataset (TimeSeriesDataset): NeuralForecast's `TimeSeriesDataset` see details [here](./tsdataset.html)
             step_size (int): steps between sequential predictions, (default 1).
             random_seed (int): random seed for the prediction.
+            quantiles (list of float, optional): Quantiles of the reconciled samples.
             **data_kwarg: additional parameters for the dataset module.
 
         Returns:
@@ -250,6 +258,7 @@ class HINT:
                 dataset=dataset,
                 step_size=step_size,
                 random_seed=random_seed,
+                quantiles=quantiles,
                 **data_module_kwargs,
             )
             return forecasts
@@ -262,15 +271,17 @@ class HINT:
         names_old = self.model.loss.output_names
         self.model.loss.quantiles = self.sample_quantiles
         self.model.loss.output_names = ["1"] * (1 + num_samples)
-        samples = self.model.predict(
-            dataset=dataset,
-            step_size=step_size,
-            random_seed=random_seed,
-            **data_module_kwargs,
-        )
+        try:
+            samples = self.model.predict(
+                dataset=dataset,
+                step_size=step_size,
+                random_seed=random_seed,
+                **data_module_kwargs,
+            )
+        finally:
+            self.model.loss.quantiles = quantiles_old
+            self.model.loss.output_names = names_old
         samples = samples[:, 1:]  # Eliminate mean from quantiles
-        self.model.loss.quantiles = quantiles_old
-        self.model.loss.output_names = names_old
 
         # Hack requires to break quantiles correlations between samples
         idxs = np.random.choice(num_samples, size=samples.shape, replace=True)
@@ -286,9 +297,10 @@ class HINT:
         sample_mean = np.mean(samples, axis=-1, keepdims=True)
         sample_mean = sample_mean.reshape(-1, 1)
 
-        forecasts = np.quantile(samples, self.model.loss.quantiles, axis=-1)
+        output_quantiles = quantiles_old if quantiles is None else quantiles
+        forecasts = np.quantile(samples, output_quantiles, axis=-1)
         forecasts = forecasts.transpose(1, 2, 3, 0)  # [...,samples]
-        forecasts = forecasts.reshape(-1, len(self.model.loss.quantiles))
+        forecasts = forecasts.reshape(-1, len(output_quantiles))
 
         forecasts = np.concatenate([sample_mean, forecasts], axis=-1)
         return forecasts
