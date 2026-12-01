@@ -132,6 +132,42 @@ def test_hint_fit_predict():
             np.testing.assert_allclose(children_sum, parent_value, rtol=1e-6)
 
 
+def test_hint_cv_requested_quantiles_preserve_reconciliation():
+    Y_df, S, _ = setup_synthetic_data()
+    nhits = NHITS(
+        h=4,
+        input_size=4,
+        max_steps=1,
+        loss=GMM(n_components=2, quantiles=[0.25, 0.75], num_samples=32),
+    )
+    nf = NeuralForecast(
+        models=[HINT(h=4, model=nhits, S=S, reconciliation="BottomUp")], freq="Q"
+    )
+    nf.fit(Y_df)
+    bootstrap_state = np.random.get_state()
+    cv = nf.cross_validation(
+        Y_df, n_windows=2, step_size=2, use_fitted=True, level=[80]
+    )
+    assert [col for col in cv if col.startswith("HINT")] == [
+        "HINT",
+        "HINT-lo-80",
+        "HINT-hi-80",
+    ]
+    assert (cv["HINT-lo-80"] <= cv["HINT-hi-80"]).all()
+    for _, window in cv.groupby(["cutoff", "ds"]):
+        means = window["HINT"].to_numpy()
+        np.testing.assert_allclose(means, S @ means[-S.shape[1] :], rtol=1e-6)
+    np.random.set_state(bootstrap_state)
+    repeated = nf.cross_validation(
+        Y_df, n_windows=2, step_size=2, use_fitted=True, quantiles=[0.1, 0.9]
+    )
+    np.testing.assert_allclose(
+        repeated[["HINT", "HINT_ql0.1", "HINT_ql0.9"]],
+        cv[["HINT", "HINT-lo-80", "HINT-hi-80"]],
+    )
+    np.testing.assert_array_equal(nf.models[0].model.loss.quantiles, [0.25, 0.75])
+
+
 def _make_auto_hint(S, quantiles, config=None):
     if config is None:
         config = {
