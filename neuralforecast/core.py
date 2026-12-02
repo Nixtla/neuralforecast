@@ -1039,7 +1039,11 @@ class NeuralForecast:
             # Encode categoricals with the vocabulary fitted on the training data
             val_df = self._encode_categoricals(val_df)
             val_dataset = self.dataset.align(
-                val_df, id_col=id_col, time_col=time_col, target_col=target_col
+                val_df,
+                id_col=id_col,
+                time_col=time_col,
+                target_col=target_col,
+                ids=self.uids,
             )
             if val_dataset.min_size != val_dataset.max_size:
                 raise ValueError(
@@ -1050,19 +1054,21 @@ class NeuralForecast:
             val_size = val_dataset.min_size
             train_indptr = self.dataset.indptr
             self.dataset = self.dataset.append(val_dataset)
-            _, _, self.last_dates, val_ds = TimeSeriesDataset.from_df(
+            val_raw, val_ids, val_last_dates, val_ds = TimeSeriesDataset.from_df(
                 df=val_df, id_col=id_col, time_col=time_col, target_col=target_col
             )
+            val_pos = TimeSeriesDataset._series_positions(val_ids, self.uids)
+            self.last_dates = val_last_dates[val_pos]
             # Match append's per-series order: training followed by validation.
             self.ds = np.concatenate(
                 [
                     np.concatenate(
                         (
                             self.ds[train_indptr[i] : train_indptr[i + 1]],
-                            val_ds[val_dataset.indptr[i] : val_dataset.indptr[i + 1]],
+                            val_ds[val_raw.indptr[p] : val_raw.indptr[p + 1]],
                         )
                     )
-                    for i in range(self.dataset.n_groups)
+                    for i, p in enumerate(val_pos)
                 ]
             )
 
@@ -1529,6 +1535,7 @@ class NeuralForecast:
             id_col=self.id_col,
             time_col=self.time_col,
             target_col=self.target_col,
+            ids=uids,
         )
         self._scalers_transform(futr_dataset)
         dataset = dataset.append(futr_dataset)
@@ -1911,6 +1918,7 @@ class NeuralForecast:
             id_col=self.id_col,
             time_col=self.time_col,
             target_col=self.target_col,
+            ids=uids,
         )
         self._scalers_transform(futr_dataset)
         full_dataset = dataset.append(futr_dataset)
