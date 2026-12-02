@@ -11,6 +11,7 @@ import torch
 import torch.nn as nn
 
 from ..common._base_model import BaseModel
+from ..common._modules import _untie_activation_weights
 from ..losses.pytorch import MAE
 
 
@@ -194,7 +195,6 @@ class NBEATSBlock(nn.Module):
         self.stat_input_size = stat_input_size
 
         assert activation in ACTIVATIONS, f"{activation} is not in {ACTIVATIONS}"
-        activ = getattr(nn, activation)()
 
         # Input vector for the block is
         # y_lags (input_size) + historical exogenous (hist_input_size*input_size) +
@@ -212,7 +212,7 @@ class NBEATSBlock(nn.Module):
         ]
         for layer in mlp_units:
             hidden_layers.append(nn.Linear(in_features=layer[0], out_features=layer[1]))
-            hidden_layers.append(activ)
+            hidden_layers.append(getattr(nn, activation)())
 
             if self.dropout_prob > 0:
                 hidden_layers.append(nn.Dropout(p=self.dropout_prob))
@@ -220,6 +220,9 @@ class NBEATSBlock(nn.Module):
         output_layer = [nn.Linear(in_features=mlp_units[-1][1], out_features=n_theta)]
         layers = hidden_layers + output_layer
         self.layers = nn.Sequential(*layers)
+        self._register_load_state_dict_pre_hook(
+            _untie_activation_weights, with_module=True
+        )
         self.basis = basis
 
     def forward(
@@ -321,7 +324,7 @@ class NBEATSx(BaseModel):
         step_size (int): step size between each window of temporal data.
         scaler_type (str): type of scaler for temporal inputs normalization see [temporal scalers](https://github.com/Nixtla/neuralforecast/blob/main/neuralforecast/common/_scalers.py).
         random_seed (int): random seed initialization for replicability.
-        drop_last_loader (bool): if True `TimeSeriesDataLoader` drops last non-full batch.
+        drop_last_loader (bool): if True `TimeSeriesDataLoader` drops last non-full training batch.
         alias (str): optional,  Custom name of the model.
         optimizer (Subclass of 'torch.optim.Optimizer'): optional, user specified optimizer instead of the default choice (Adam).
         optimizer_kwargs (dict): optional, list of parameters used by the user specified `optimizer`.

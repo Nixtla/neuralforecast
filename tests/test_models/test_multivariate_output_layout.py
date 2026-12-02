@@ -76,15 +76,20 @@ def test_multivariate_output_layout(model_cls, config, head_name, loss_cls, norm
 
     if model_cls is RMoK:
 
-        def inject(module, args):
-            if args[1] == "denorm":
-                return raw, args[1]
-
-        handle = model.rev.register_forward_pre_hook(inject)
+        # Every expert returns the same known tensor, so the softmax gate
+        # preserves it, including when distribution heads skip RevIN's inverse.
+        handles = [
+            expert.register_forward_hook(
+                lambda module, args, output: raw.permute(0, 2, 1).reshape(
+                    batch_size * n_series, h * q
+                )
+            )
+            for expert in model.experts
+        ]
     else:
-        handle = getattr(model, head_name).register_forward_hook(
+        handles = [getattr(model, head_name).register_forward_hook(
             lambda module, args, output: raw
-        )
+        )]
 
     norm = getattr(model, "norm", getattr(model, "rev", None))
     if not normalize:
@@ -104,7 +109,8 @@ def test_multivariate_output_layout(model_cls, config, head_name, loss_cls, norm
             )
         )
     finally:
-        handle.remove()
+        for handle in handles:
+            handle.remove()
 
     expected = torch.empty(batch_size, h, n_series, q, dtype=torch.float32)
     for b in range(batch_size):
@@ -122,11 +128,11 @@ def test_multivariate_output_layout(model_cls, config, head_name, loss_cls, norm
                         value = raw[b, t * q + k, n]
                     else:
                         value = raw[b, n, t * q + k]
-                    if norm is not None:
+                    if norm is not None and not loss.is_distribution_output:
                         value = (
                             value - norm.affine_bias[0, 0, n]
                         ) / norm.affine_weight[0, 0, n]
-                    if normalize:
+                    if normalize and not loss.is_distribution_output:
                         value = value * std[b, n] + mean[b, n]
                     expected[b, t, n, k] = value
 
@@ -141,3 +147,66 @@ def test_multivariate_output_layout(model_cls, config, head_name, loss_cls, norm
     )[0]
     expected_grad = torch.autograd.grad((expected * weights).sum(), raw)[0]
     torch.testing.assert_close(actual_grad, expected_grad)
+
+
+@pytest.mark.parametrize("model_cls,config,head_name", MODEL_CONFIGS)
+@pytest.mark.parametrize(
+    "make_loss",
+    [
+        pytest.param(lambda: GMM(n_components=2, weighted=True), id="GMM"),
+        pytest.param(lambda: DistributionLoss(distribution="StudentT"), id="StudentT"),
+    ],
+)
+@pytest.mark.parametrize("scaler_type", ["identity", "standard", "minmax1"])
+def test_distribution_heads_decode_with_the_window_statistics(
+    model_cls, config, head_name, make_loss, scaler_type
+):
+    # The model normalizes each window in the scaler's coordinates, so its mean and
+    # std have to be mapped back through the scaler's inverse before they anchor
+    # the distribution. Two windows at different levels expose shifts and scales.
+    torch.manual_seed(0)
+    loss = make_loss()
+    model = model_cls(
+        h=2, input_size=4, n_series=2, loss=loss, scaler_type=scaler_type, **config
+    ).eval()
+    y = torch.tensor(
+        [
+            [[1.0, 100.0], [2.0, 120.0], [3.0, 140.0], [4.0, 160.0]],
+            [[20.0, 600.0], [22.0, 610.0], [24.0, 620.0], [26.0, 630.0]],
+        ]
+    )
+    z = model.scaler.transform(y.unsqueeze(2), torch.ones_like(y.unsqueeze(2)))
+    z = z[:, :, 0, :]
+    output = loss.domain_map(
+        model(dict(insample_y=z, hist_exog=None, futr_exog=None, stat_exog=None))
+    )
+
+    shift, scale = model.scaler.x_shift[:, :, 0, :], model.scaler.x_scale[:, :, 0, :]
+    window_mean = z.mean(1, keepdim=True)
+    window_std = (z.var(1, keepdim=True, unbiased=False) + 1e-5).sqrt()
+    loc = model.scaler.inverse_scaler(window_mean, shift, scale)
+    # The scaler's inverse is affine, so one unit step gives its slope.
+    slope = model.scaler.inverse_scaler(window_mean + 1, shift, scale) - loc
+    expected = loss.scale_decouple(output=output, loc=loc, scale=slope * window_std)
+    for got, want in zip(model._distribution_args(output, y_idx=0), expected):
+        torch.testing.assert_close(got, want)
+
+
+@pytest.mark.parametrize(
+    "model_cls,config,head_name", [c for c in MODEL_CONFIGS if c[0] is not RMoK]
+)
+def test_disabled_normalization_uses_scaler_statistics(model_cls, config, head_name):
+    flag = "revin" if model_cls in (TSMixer, TSMixerx) else "use_norm"
+    loss = GMM(n_components=2)
+    model = model_cls(
+        h=2, input_size=4, n_series=2, loss=loss, **config, **{flag: False}
+    ).eval()
+    y = torch.tensor([[[1.0, 100.0], [2.0, 120.0], [3.0, 140.0], [4.0, 160.0]]])
+    model.scaler.transform(y.unsqueeze(2), torch.ones(1, 4, 1, 2))
+    output = loss.domain_map(
+        model(dict(insample_y=y, hist_exog=None, futr_exog=None, stat_exog=None))
+    )
+    assert model._distribution_output_scale == (None, None)
+    expected = loss.scale_decouple(output, *model._get_loc_scale(0))
+    for got, want in zip(model._distribution_args(output, 0), expected):
+        torch.testing.assert_close(got, want)

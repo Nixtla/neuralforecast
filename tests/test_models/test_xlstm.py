@@ -10,6 +10,7 @@ from .test_helpers import (
     assert_decoder_activation_applied,
     assert_no_decoder_activation_warning,
     check_args,
+    decoder_activations,
 )
 
 
@@ -30,7 +31,8 @@ def test_xlstm_decoder_activation():
     assert_no_decoder_activation_warning(xLSTM, **kwargs)
 
     # The default is GELU, not the 'ReLU' the helper falls back to
-    assert isinstance(xLSTM(**kwargs).mlp_decoder.activation, nn.GELU)
+    activations = decoder_activations(xLSTM(**kwargs).mlp_decoder)
+    assert activations and all(a is nn.GELU for a in activations)
 
     assert_decoder_activation_applied(xLSTM, **kwargs)
 
