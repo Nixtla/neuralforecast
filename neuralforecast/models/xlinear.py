@@ -74,7 +74,7 @@ class XLinear(BaseModel):
         step_size (int): Step size between each window of temporal data.
         scaler_type (str): type of scaler for temporal inputs normalization see [temporal scalers](https://github.com/Nixtla/neuralforecast/blob/main/neuralforecast/common/_scalers.py).
         random_seed (int): Random seed for pytorch initializer and numpy generators.
-        drop_last_loader (bool): If True, TimeSeriesDataLoader drops last non-full batch.
+        drop_last_loader (bool): If True, TimeSeriesDataLoader drops last non-full training batch.
         alias (str): Optional custom name of the model.
         optimizer (Subclass of 'torch.optim.Optimizer'): Optional user specified optimizer.
         optimizer_kwargs (dict): Optional list of parameters used by the user specified optimizer.
@@ -328,7 +328,7 @@ class XLinear(BaseModel):
         dec_out = dec_out.permute(0, 2, 1)
 
         # Reverse normalization
-        if self.use_norm:
+        if self.use_norm and self._keep_window_stats(means, stdev):
             dec_out = dec_out * stdev[:, 0:1, :]
             dec_out = dec_out + means[:, 0:1, :]
 

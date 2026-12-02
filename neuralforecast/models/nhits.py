@@ -12,6 +12,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from ..common._base_model import BaseModel
+from ..common._modules import _untie_activation_weights
 from ..losses.pytorch import MAE
 
 
@@ -117,8 +118,6 @@ class NHITSBlock(nn.Module):
         assert activation in ACTIVATIONS, f"{activation} is not in {ACTIVATIONS}"
         assert pooling_mode in POOLING, f"{pooling_mode} is not in {POOLING}"
 
-        activ = getattr(nn, activation)()
-
         self.pooling_layer = getattr(nn, pooling_mode)(
             kernel_size=n_pool_kernel_size, stride=n_pool_kernel_size, ceil_mode=True
         )
@@ -129,7 +128,7 @@ class NHITSBlock(nn.Module):
         ]
         for layer in mlp_units:
             hidden_layers.append(nn.Linear(in_features=layer[0], out_features=layer[1]))
-            hidden_layers.append(activ)
+            hidden_layers.append(getattr(nn, activation)())
 
             if self.dropout_prob > 0:
                 # raise NotImplementedError('dropout')
@@ -138,6 +137,9 @@ class NHITSBlock(nn.Module):
         output_layer = [nn.Linear(in_features=mlp_units[-1][1], out_features=n_theta)]
         layers = hidden_layers + output_layer
         self.layers = nn.Sequential(*layers)
+        self._register_load_state_dict_pre_hook(
+            _untie_activation_weights, with_module=True
+        )
         self.basis = basis
 
     def forward(
@@ -225,7 +227,7 @@ class NHITS(BaseModel):
         step_size (int): step size between each window of temporal data.
         scaler_type (str): type of scaler for temporal inputs normalization see [temporal scalers](https://github.com/Nixtla/neuralforecast/blob/main/neuralforecast/common/_scalers.py).
         random_seed (int): random_seed for pytorch initializer and numpy generators.
-        drop_last_loader (bool): if True `TimeSeriesDataLoader` drops last non-full batch.
+        drop_last_loader (bool): if True `TimeSeriesDataLoader` drops last non-full training batch.
         alias (str): optional,  Custom name of the model.
         optimizer (Subclass of 'torch.optim.Optimizer'): optional, user specified optimizer instead of the default choice (Adam).
         optimizer_kwargs (dict): optional, list of parameters used by the user specified `optimizer`.

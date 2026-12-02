@@ -35,7 +35,7 @@ from neuralforecast._serialization import (
     load_tensors,
     save_tensors,
 )
-from neuralforecast.common.enums import ExplainerEnum
+from neuralforecast.common.enums import ALL_EXPLAINERS, ExplainerEnum
 from neuralforecast.models import (
     GRU,
     KAN,
@@ -83,10 +83,12 @@ from neuralforecast.utils import (
     DEFAULT_QUANTILE_GRID,
     PredictionIntervals,
     VALID_SIMULATION_METHODS,
+    _format_level,
     get_prediction_interval_method,
     level_to_quantiles,
     quantiles_to_level,
     sample_from_quantiles,
+    uncross_quantiles,
 )
 
 from .common._base_auto import BaseAuto, MockTrial
@@ -651,7 +653,14 @@ class NeuralForecast:
             )
         df = ufp.copy_if_pandas(df, deep=False)
         for col in cols:
-            df[col] = df[col].map(self.categorical_vocab_[col]).fillna(0).astype(np.int64)
+            # map from object: a category dtype can't take the fill value 0
+            df[col] = (
+                df[col]
+                .astype(object)
+                .map(self.categorical_vocab_[col])
+                .fillna(0)
+                .astype(np.int64)
+            )
         return df
 
     def _scalers_fit_transform(self, dataset: TimeSeriesDataset) -> None:
@@ -1039,9 +1048,22 @@ class NeuralForecast:
                     f"{val_dataset.min_size} to {val_dataset.max_size}"
                 )
             val_size = val_dataset.min_size
+            train_indptr = self.dataset.indptr
             self.dataset = self.dataset.append(val_dataset)
-            _, _, self.last_dates, _ = TimeSeriesDataset.from_df(
+            _, _, self.last_dates, val_ds = TimeSeriesDataset.from_df(
                 df=val_df, id_col=id_col, time_col=time_col, target_col=target_col
+            )
+            # Match append's per-series order: training followed by validation.
+            self.ds = np.concatenate(
+                [
+                    np.concatenate(
+                        (
+                            self.ds[train_indptr[i] : train_indptr[i + 1]],
+                            val_ds[val_dataset.indptr[i] : val_dataset.indptr[i + 1]],
+                        )
+                    )
+                    for i in range(self.dataset.n_groups)
+                ]
             )
 
         if val_size is not None:
@@ -2053,8 +2075,8 @@ class NeuralForecast:
             )
         if not hasattr(captum.attr, explainer):
             raise ValueError(f"Explainer {explainer} is not available in captum.")
-        if explainer not in ExplainerEnum.AllExplainers:
-            all_explainers = ", ".join(ExplainerEnum.AllExplainers)
+        if explainer not in ALL_EXPLAINERS:
+            all_explainers = ", ".join(ALL_EXPLAINERS)
             raise ValueError(
                 f"Explainer {explainer} is not supported. Supported explainers are: {all_explainers}."
             )
@@ -2128,7 +2150,7 @@ class NeuralForecast:
             error_msg = "No models support explanations with the current configuration. "
             if any(model.RECURRENT for model in self.models) and explainer == ExplainerEnum.IntegratedGradients:
                 error_msg += (
-                    f"{ExplainerEnum.IntegratedGradients} is not compatible with recurrent models. "
+                    f"{ExplainerEnum.IntegratedGradients.value} is not compatible with recurrent models. "
                     "Either set recurrent=False or use a different explainer. "
                 )
             error_msg += (
@@ -2747,7 +2769,7 @@ class NeuralForecast:
             series_spans.append((start, stop, forecast_size))
 
         # Combine all series forecasts DataFrames
-        fcsts_df = ufp.vertical_concat(fcsts_dfs)
+        fcsts_df = ufp.vertical_concat(fcsts_dfs, match_categories=False)
 
         h_backup = self.h
         fcst_list = []
@@ -3205,30 +3227,17 @@ class NeuralForecast:
             elif quantiles_ is not None and isinstance(
                 model.loss, (IQLoss, HuberIQLoss)
             ):
-                # IQLoss does not give monotonically increasing quantiles, so we apply a hack: compute all quantiles, and take the quantile over the quantiles
-                quantiles_iqloss = [
-                    0.01,
-                    0.05,
-                    0.1,
-                    0.2,
-                    0.3,
-                    0.5,
-                    0.7,
-                    0.8,
-                    0.9,
-                    0.95,
-                    0.99,
-                ]
+                # Predict each requested level directly. IQLoss levels can
+                # cross, so uncross_quantiles sorts them across levels
                 fcsts_list_iqloss = []
-                for i, quantile in enumerate(quantiles_iqloss):
+                for quantile in quantiles_:
                     model_fcsts = model.predict(
                         dataset=dataset, quantiles=[quantile], h=h, **data_kwargs
                     )
                     fcsts_list_iqloss.append(model_fcsts)
-                fcsts_iqloss = np.concatenate(fcsts_list_iqloss, axis=-1)
-
-                # Get the actual requested quantiles
-                model_fcsts = np.quantile(fcsts_iqloss, quantiles_, axis=-1).T
+                model_fcsts = uncross_quantiles(
+                    np.concatenate(fcsts_list_iqloss, axis=-1), quantiles_
+                )
                 fcsts_list.append(model_fcsts)
 
                 # Get the right column names
@@ -3275,14 +3284,9 @@ class NeuralForecast:
     @staticmethod
     def _get_column_name(model_name, quantile, has_level) -> str:
         if not has_level:
-            col_name = f"{model_name}_ql{quantile}"
-        elif quantile < 0.5:
-            level_lo = int(round(100 - 200 * quantile))
-            col_name = f"{model_name}-lo-{level_lo}"
-        elif quantile > 0.5:
-            level_hi = int(round(100 - 200 * (1 - quantile)))
-            col_name = f"{model_name}-hi-{level_hi}"
-        else:
-            col_name = f"{model_name}-median"
-
-        return col_name
+            return f"{model_name}_ql{quantile}"
+        if quantile == 0.5:
+            return f"{model_name}-median"
+        level = _format_level(100 - 200 * min(quantile, 1 - quantile))
+        side = "lo" if quantile < 0.5 else "hi"
+        return f"{model_name}-{side}-{level}"
