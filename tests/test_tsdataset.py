@@ -5,6 +5,7 @@ import pyarrow.parquet as pq
 import pytest
 import torch
 
+from neuralforecast._serialization import decode_dataset, encode_dataset
 from neuralforecast.tsdataset import (
     LocalFilesTimeSeriesDataset,
     TimeSeriesDataModule,
@@ -468,6 +469,32 @@ def test_local_files_dataset_reads_chunks_in_time_order(tmp_path):
     assert dataset.last_times[0] == ds[-1]
     assert dataset.max_size == 120
     assert dataset[0]["temporal"][0].tolist() == list(range(120))
+
+
+def test_local_files_dataset_keeps_time_order_after_save_and_load(tmp_path):
+    ds = pd.date_range("2024-01-01", periods=120, freq="D")
+    series_dir = tmp_path / "unique_id=a"
+    _write_chunks(series_dir, ds, list(range(0, 121, 10)))
+    dataset = LocalFilesTimeSeriesDataset.from_data_directories([str(series_dir)])
+
+    # `series_files` isn't saved, so loading rebuilds it from the files
+    loaded = decode_dataset(*encode_dataset(dataset))
+
+    assert loaded.series_files == dataset.series_files
+    assert loaded[0]["temporal"][0].tolist() == list(range(120))
+
+
+def test_local_files_dataset_raises_on_series_without_files(tmp_path):
+    ds = pd.date_range("2024-01-01", periods=20, freq="D")
+    series_dir = tmp_path / "unique_id=a"
+    _write_chunks(series_dir, ds, [0, 10, 20])
+    meta, tensors = encode_dataset(
+        LocalFilesTimeSeriesDataset.from_data_directories([str(series_dir)])
+    )
+    meta["fields"]["files_ds"] = [str(tmp_path / "unique_id=missing")]
+
+    with pytest.raises(ValueError, match="No parquet files found"):
+        decode_dataset(meta, tensors)
 
 
 def test_local_files_dataset_raises_on_overlapping_chunks(tmp_path):

@@ -518,17 +518,13 @@ class LocalFilesTimeSeriesDataset(BaseTimeSeriesDataset):
             static_cols=static_cols,
         )
         self.files_ds = files_ds
-        # Files of each series, sorted by time. Computed once from the metadata.
+        # Files of each series, sorted by time. Rebuilt from the metadata when a
+        # saved dataset is loaded.
         if series_files is None:
-            import pyarrow.parquet as pq
-
-            series_files = []
-            for series_dir in files_ds:
-                bounds = {
-                    str(file): self._file_bounds(pq.read_metadata(file), time_col)
-                    for file in Path(series_dir).glob("*.parquet")
-                }
-                series_files.append(self._sort_files(bounds))
+            series_files = [
+                self._sort_files(series_dir, self._read_bounds(series_dir, time_col))
+                for series_dir in files_ds
+            ]
         self.series_files = series_files
         self.id_col = id_col
         self.time_col = time_col
@@ -550,8 +546,22 @@ class LocalFilesTimeSeriesDataset(BaseTimeSeriesDataset):
         return min(s.min for s in stats), max(s.max for s in stats)
 
     @staticmethod
-    def _sort_files(bounds):
+    def _read_bounds(series_dir, time_col):
+        """Map each parquet file of one series to its (min, max) time."""
+        import pyarrow.parquet as pq
+
+        return {
+            str(file): LocalFilesTimeSeriesDataset._file_bounds(
+                pq.read_metadata(file), time_col
+            )
+            for file in Path(series_dir).glob("*.parquet")
+        }
+
+    @staticmethod
+    def _sort_files(series_dir, bounds):
         """Sort the files of one series by time. `bounds` maps file -> (min, max)."""
+        if not bounds:
+            raise ValueError(f"No parquet files found in {series_dir}.")
         files = sorted(bounds, key=lambda f: bounds[f][0])
         for prev, cur in zip(files, files[1:]):
             if bounds[cur][0] <= bounds[prev][1]:
@@ -645,7 +655,6 @@ class LocalFilesTimeSeriesDataset(BaseTimeSeriesDataset):
                 raise ValueError(f"paths must be directories, {dir} is not.")
             uid = dir_path.name.split("=")[-1]
             total_rows = 0
-            last_time = None
             bounds = {}
             for file in dir_path.glob("*.parquet"):
                 meta = pa.parquet.read_metadata(file)
@@ -653,17 +662,6 @@ class LocalFilesTimeSeriesDataset(BaseTimeSeriesDataset):
                 col2pos = {
                     rg.column(i).path_in_schema: i for i in range(rg.num_columns)
                 }
-
-                last_time_file = (
-                    meta.row_group(meta.num_row_groups - 1)
-                    .column(col2pos[time_col])
-                    .statistics.max
-                )
-                last_time = (
-                    max(last_time, last_time_file)
-                    if last_time is not None
-                    else last_time_file
-                )
                 bounds[str(file)] = LocalFilesTimeSeriesDataset._file_bounds(
                     meta, time_col
                 )
@@ -688,11 +686,13 @@ class LocalFilesTimeSeriesDataset(BaseTimeSeriesDataset):
                 else:
                     expected_temporal.add("available_mask")
 
-            series_files.append(LocalFilesTimeSeriesDataset._sort_files(bounds))
+            series_files.append(
+                LocalFilesTimeSeriesDataset._sort_files(dir_path, bounds)
+            )
             max_size = max(total_rows, max_size)
             min_size = min(total_rows, min_size)
             ids.append(uid)
-            last_times.append(last_time)
+            last_times.append(max(end for _, end in bounds.values()))
 
         last_times = pd.Index(last_times, name=time_col)
         ids = pd.Series(ids, name=id_col)
