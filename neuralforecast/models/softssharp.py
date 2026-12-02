@@ -8,7 +8,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from ..common._base_model import BaseModel
-from ..common._modules import TransEncoder, TransEncoderLayer
+from ..common._modules import TransEncoder, TransEncoderLayer, _drop_legacy_buffer
 from ..losses.pytorch import MAE
 from .softs import DataEmbedding_inverted
 
@@ -16,7 +16,14 @@ from .softs import DataEmbedding_inverted
 class PositionalEmbedding(nn.Module):
     def __init__(self, d_series, max_len=5000):
         super(PositionalEmbedding, self).__init__()
-        self.register_buffer("position_embedding", torch.zeros(1, max_len, d_series))
+        self.register_buffer(
+            "position_embedding",
+            torch.zeros(1, max_len, d_series),
+            persistent=False,
+        )
+        self._register_load_state_dict_pre_hook(
+            _drop_legacy_buffer("position_embedding")
+        )
 
         position = torch.arange(0, max_len).unsqueeze(1).float()
         div_term = torch.exp(
