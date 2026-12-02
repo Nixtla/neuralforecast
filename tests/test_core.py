@@ -4,6 +4,7 @@ import shutil
 import sys
 import tempfile
 import warnings
+from copy import deepcopy
 from datetime import date
 from pathlib import Path
 from unittest.mock import patch
@@ -1040,6 +1041,44 @@ def test_predict_insample_diff_lengths(setup_models_for_insample):
     assert len(forecasts) == expected_size, (
         f"Shape mismatch in predict_insample: {len(forecasts)=}, {expected_size=}"
     )
+
+# Test predict_insample batches series of the same length
+@pytest.mark.parametrize("step_size", [1, 3])
+def test_predict_insample_batches_series_by_length(step_size):
+    # Lengths alternate, so batching by length has to put the rows back in order.
+    lengths = [60, 80, 60, 80, 75]
+    df = pd.concat(
+        [
+            pd.DataFrame(
+                {
+                    "unique_id": f"id_{i}",
+                    "ds": pd.date_range("2000-01-01", periods=n, freq="D"),
+                    "y": np.sin(np.arange(n) / (i + 2)) + i,
+                }
+            )
+            for i, n in enumerate(lengths)
+        ]
+    )
+    nf = NeuralForecast(
+        models=[MLP(h=7, input_size=14, max_steps=2, scaler_type=None)], freq="D"
+    )
+    nf.fit(df)
+
+    model = nf.models[0]
+    with patch.object(model, "predict", wraps=model.predict) as predict:
+        batched = nf.predict_insample(step_size=step_size)
+    assert predict.call_count == len(set(lengths))
+
+    # Each series must get the same predictions as when it is predicted alone.
+    for uid, series_df in df.groupby("unique_id"):
+        nf_single = deepcopy(nf)
+        nf_single.dataset, nf_single.uids, _, nf_single.ds = (
+            TimeSeriesDataset.from_df(series_df)
+        )
+        single = nf_single.predict_insample(step_size=step_size)
+        expected = batched[batched["unique_id"] == uid].reset_index(drop=True)
+        pd.testing.assert_frame_equal(single, expected, rtol=1e-5, atol=1e-5)
+
 
 @pytest.mark.parametrize("step_size, test_size", [(7, 0), (9, 0), (7, 5), (9, 5)])
 def test_predict_insample_step_size(setup_airplane_data, step_size, test_size):

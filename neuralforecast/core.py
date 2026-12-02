@@ -9,7 +9,7 @@ import pickle
 import warnings
 from copy import deepcopy
 from itertools import chain
-from typing import Any, Dict, List, Optional, Sequence, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import fsspec
 import numpy as np
@@ -2740,67 +2740,70 @@ class NeuralForecast:
                     f"Model {model} is multivariate. Insample predictions are not supported for multivariate models."
                 )
 
-        # Process each series separately
-        fcsts_dfs = []
-        series_spans = []
+        # Each series keeps its history up to `stop`, and its forecast span starts
+        # `forefront_offset` steps in so the windows end on the last insample step.
+        sizes = np.diff(self.dataset.indptr)
+        _, forefront_offsets = np.divmod(sizes - test_size - self.h, step_size)
+        starts = self.dataset.indptr[:-1]
+        stops = self.dataset.indptr[1:] - test_size
+        forecast_sizes = stops - starts - forefront_offsets
 
-        for i in range(self.dataset.n_groups):
-            # Calculate series-specific length and offset
-            series_length = self.dataset.indptr[i + 1] - self.dataset.indptr[i]
-            _, forefront_offset = np.divmod(
-                (series_length - test_size - self.h), step_size
-            )
-            start = self.dataset.indptr[i]
-            stop = self.dataset.indptr[i + 1] - test_size
-            times = self.ds[start + forefront_offset : stop]
-            forecast_size = len(times)
-            series_fcsts_df = _insample_times(
-                times=times,
-                uids=self.uids[i : i + 1],
-                indptr=np.array([0, forecast_size]),
-                h=self.h,
-                freq=self.freq,
-                step_size=step_size,
-                id_col=self.id_col,
-                time_col=self.time_col,
-            )
+        times_idxs = np.concatenate(
+            [
+                np.arange(start + offset, stop)
+                for start, offset, stop in zip(starts, forefront_offsets, stops)
+            ]
+        )
+        fcsts_df = _insample_times(
+            times=self.ds[times_idxs],
+            uids=self.uids,
+            indptr=np.append(0, np.cumsum(forecast_sizes)),
+            h=self.h,
+            freq=self.freq,
+            step_size=step_size,
+            id_col=self.id_col,
+            time_col=self.time_col,
+        )
 
-            fcsts_dfs.append(series_fcsts_df)
-            series_spans.append((start, stop, forecast_size))
-
-        # Combine all series forecasts DataFrames
-        fcsts_df = ufp.vertical_concat(fcsts_dfs, match_categories=False)
+        # Series with the same trimmed length and forecast span produce the same
+        # windows, so they can be predicted together instead of one at a time.
+        groups: Dict[Tuple[int, int], List[int]] = {}
+        for i, key in enumerate(zip(stops - starts, forecast_sizes)):
+            groups.setdefault(key, []).append(i)
 
         h_backup = self.h
-        fcst_list = []
-        # Generate predictions for each dataset
-        for i, (start, stop, forecast_size) in enumerate(series_spans):
-            # Copy one series at a time, retaining context before the first origin.
+        series_fcsts: List[Optional[np.ndarray]] = [None] * self.dataset.n_groups
+        for (trimmed_size, forecast_size), idxs in groups.items():
+            idxs_arr = np.array(idxs)
+            temporal_idxs = np.concatenate(
+                [np.arange(starts[i], stops[i]) for i in idxs]
+            )
             trimmed_dataset = TimeSeriesDataset(
-                temporal=self.dataset.temporal[start:stop],
+                temporal=self.dataset.temporal[temporal_idxs],
                 temporal_cols=self.dataset.temporal_cols,
                 static=None
                 if self.dataset.static is None
-                else self.dataset.static[i : i + 1],
+                else self.dataset.static[idxs_arr],
                 static_cols=self.dataset.static_cols,
-                indptr=np.array([0, stop - start]),
+                indptr=np.arange(len(idxs) + 1) * trimmed_size,
                 y_idx=self.dataset.y_idx,
             )
             # The forecast span excludes the earlier context kept in the dataset.
-            self.h = forecast_size
+            self.h = int(forecast_size)
             fcsts, cols = self._generate_forecasts(
                 dataset=trimmed_dataset,
-                uids=self.uids[i : i + 1],
+                uids=ufp.take_rows(self.uids, idxs_arr),
                 quantiles_=quantiles_,
                 level_=level_,
                 has_level=has_level,
                 step_size=step_size,
                 h=None,
             )
-            fcst_list.append(fcsts)
-
-        fcsts = np.vstack(fcst_list)
+            # Rows come out series by series, in the order of `idxs`.
+            for i, series_fcst in zip(idxs, np.split(fcsts, len(idxs))):
+                series_fcsts[i] = series_fcst
         self.h = h_backup
+        fcsts = np.vstack(series_fcsts)
 
         # Add original y values
         original_y = {
