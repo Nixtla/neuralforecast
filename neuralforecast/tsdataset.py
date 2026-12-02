@@ -489,6 +489,8 @@ class LocalFilesTimeSeriesDataset(BaseTimeSeriesDataset):
         y_idx (int): Index of target variable.
         static (Optional): Static features array.
         static_cols (Optional): Column names for static features.
+        series_files (Optional): For each series, its files sorted by time. Read from
+            the metadata of the files in `files_ds` when not given.
     """
 
     def __init__(
@@ -505,6 +507,7 @@ class LocalFilesTimeSeriesDataset(BaseTimeSeriesDataset):
         y_idx: int,
         static=None,
         static_cols=None,
+        series_files=None,
     ):
         super().__init__(
             temporal_cols=temporal_cols,
@@ -515,6 +518,14 @@ class LocalFilesTimeSeriesDataset(BaseTimeSeriesDataset):
             static_cols=static_cols,
         )
         self.files_ds = files_ds
+        # Files of each series, sorted by time. Rebuilt from the metadata when a
+        # saved dataset is loaded.
+        if series_files is None:
+            series_files = [
+                self._sort_files(series_dir, self._read_bounds(series_dir, time_col))
+                for series_dir in files_ds
+            ]
+        self.series_files = series_files
         self.id_col = id_col
         self.time_col = time_col
         self.target_col = target_col
@@ -523,14 +534,55 @@ class LocalFilesTimeSeriesDataset(BaseTimeSeriesDataset):
         self.indices = indices
         self.n_groups = len(files_ds)
 
+    @staticmethod
+    def _file_bounds(meta, time_col):
+        rg = meta.row_group(0)
+        pos = [rg.column(i).path_in_schema for i in range(rg.num_columns)].index(
+            time_col
+        )
+        stats = [
+            meta.row_group(i).column(pos).statistics for i in range(meta.num_row_groups)
+        ]
+        return min(s.min for s in stats), max(s.max for s in stats)
+
+    @staticmethod
+    def _read_bounds(series_dir, time_col):
+        """Map each parquet file of one series to its (min, max) time."""
+        import pyarrow.parquet as pq
+
+        return {
+            str(file): LocalFilesTimeSeriesDataset._file_bounds(
+                pq.read_metadata(file), time_col
+            )
+            for file in Path(series_dir).glob("*.parquet")
+        }
+
+    @staticmethod
+    def _sort_files(series_dir, bounds):
+        """Sort the files of one series by time. `bounds` maps file -> (min, max)."""
+        if not bounds:
+            raise ValueError(f"No parquet files found in {series_dir}.")
+        files = sorted(bounds, key=lambda f: bounds[f][0])
+        for prev, cur in zip(files, files[1:]):
+            if bounds[cur][0] <= bounds[prev][1]:
+                raise ValueError(
+                    f"Files of the same series overlap in time: {cur} starts at "
+                    f"{bounds[cur][0]}, but {prev} ends at {bounds[prev][1]}."
+                )
+        return files
+
     def __getitem__(self, idx):
         if not isinstance(idx, int):
             raise ValueError(f"idx must be int, got {type(idx)}")
 
+        import pyarrow.parquet as pq
+
         temporal_cols = self.temporal_cols.copy()
-        data = pd.read_parquet(
-            self.files_ds[idx], columns=temporal_cols.tolist()
-        ).to_numpy()
+        data = (
+            pq.read_table(self.series_files[idx], columns=temporal_cols.tolist())
+            .to_pandas()
+            .to_numpy()
+        )
         data, temporal_cols = TimeSeriesDataset._ensure_available_mask(
             data, temporal_cols
         )
@@ -593,6 +645,7 @@ class LocalFilesTimeSeriesDataset(BaseTimeSeriesDataset):
         min_size = float("inf")
         last_times = []
         ids = []
+        series_files = []
         expected_temporal = {target_col, *exogs}
         available_mask_seen = True
 
@@ -602,23 +655,15 @@ class LocalFilesTimeSeriesDataset(BaseTimeSeriesDataset):
                 raise ValueError(f"paths must be directories, {dir} is not.")
             uid = dir_path.name.split("=")[-1]
             total_rows = 0
-            last_time = None
+            bounds = {}
             for file in dir_path.glob("*.parquet"):
                 meta = pa.parquet.read_metadata(file)
                 rg = meta.row_group(0)
                 col2pos = {
                     rg.column(i).path_in_schema: i for i in range(rg.num_columns)
                 }
-
-                last_time_file = (
-                    meta.row_group(meta.num_row_groups - 1)
-                    .column(col2pos[time_col])
-                    .statistics.max
-                )
-                last_time = (
-                    max(last_time, last_time_file)
-                    if last_time is not None
-                    else last_time_file
+                bounds[str(file)] = LocalFilesTimeSeriesDataset._file_bounds(
+                    meta, time_col
                 )
                 total_rows += sum(
                     meta.row_group(i).num_rows for i in range(meta.num_row_groups)
@@ -641,10 +686,13 @@ class LocalFilesTimeSeriesDataset(BaseTimeSeriesDataset):
                 else:
                     expected_temporal.add("available_mask")
 
+            series_files.append(
+                LocalFilesTimeSeriesDataset._sort_files(dir_path, bounds)
+            )
             max_size = max(total_rows, max_size)
             min_size = min(total_rows, min_size)
             ids.append(uid)
-            last_times.append(last_time)
+            last_times.append(max(end for _, end in bounds.values()))
 
         last_times = pd.Index(last_times, name=time_col)
         ids = pd.Series(ids, name=id_col)
@@ -666,6 +714,7 @@ class LocalFilesTimeSeriesDataset(BaseTimeSeriesDataset):
             y_idx=0,
             static=static,
             static_cols=static_cols,
+            series_files=series_files,
         )
         return dataset
 
