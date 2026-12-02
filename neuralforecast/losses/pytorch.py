@@ -3402,11 +3402,9 @@ class Accuracy(BasePointLoss):
             float: Accuracy.
         """
 
-        if mask is None:
-            mask = torch.ones_like(y_hat)
-
-        measure = (y == y_hat) * mask
-        accuracy = torch.mean(measure)
+        weights = self._compute_weights(y=y, mask=mask)
+        measure = (y == y_hat).to(weights.dtype)
+        accuracy = _weighted_mean(losses=measure, weights=weights)
         return accuracy
 
 
