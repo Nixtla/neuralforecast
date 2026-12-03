@@ -8,6 +8,7 @@ __all__ = ['TimeSeriesLoader', 'BaseTimeSeriesDataset', 'TimeSeriesDataset', 'Lo
 from collections.abc import Mapping
 from pathlib import Path
 from typing import List, Optional, Sequence, Union
+from urllib.parse import unquote
 
 import numpy as np
 import pandas as pd
@@ -140,10 +141,8 @@ class BaseTimeSeriesDataset(Dataset):
         return data, temporal_cols
 
     @staticmethod
-    def _extract_static_features(static_df, id_col, sort=True):
+    def _extract_static_features(static_df, id_col):
         if static_df is not None:
-            if sort:
-                static_df = ufp.sort(static_df, by=id_col)
             static_cols = [col for col in static_df.columns if col != id_col]
             static = ufp.to_numpy(static_df[static_cols])
             static_cols = pd.Index(static_cols)
@@ -420,7 +419,7 @@ class TimeSeriesDataset(BaseTimeSeriesDataset):
         if static_df is not None:
             static_df = TimeSeriesDataset._align_static_df(static_df, ids, id_col)
         static, static_cols = TimeSeriesDataset._extract_static_features(
-            static_df, id_col, sort=False
+            static_df, id_col
         )
         # processor sets y as the first column
         temporal_cols = pd.Index(
@@ -636,11 +635,6 @@ class LocalFilesTimeSeriesDataset(BaseTimeSeriesDataset):
         """
         import pyarrow as pa
 
-        # Define indices if not given and then extract static features
-        static, static_cols = TimeSeriesDataset._extract_static_features(
-            static_df, id_col
-        )
-
         max_size = 0
         min_size = float("inf")
         last_times = []
@@ -696,6 +690,28 @@ class LocalFilesTimeSeriesDataset(BaseTimeSeriesDataset):
 
         last_times = pd.Index(last_times, name=time_col)
         ids = pd.Series(ids, name=id_col)
+        if static_df is not None:
+            # match static_df rows to the directories by id; partition directory
+            # names hold the URL-encoded Arrow string form of the id (1.0 -> "1",
+            # False -> "false"), so cast the static ids to strings the same way
+            static_ids = static_df[id_col]
+            try:
+                arrow_ids = (
+                    static_ids.to_arrow()
+                    if hasattr(static_ids, "to_arrow")
+                    else pa.Array.from_pandas(static_ids)
+                )
+                str_ids = arrow_ids.cast(pa.string()).to_pylist()
+            except (pa.ArrowInvalid, pa.ArrowNotImplementedError, pa.ArrowTypeError):
+                str_ids = [str(uid) for uid in static_ids.to_list()]
+            static_df = ufp.copy_if_pandas(static_df, deep=False)
+            static_df = ufp.assign_columns(static_df, id_col, str_ids)
+            static_df = TimeSeriesDataset._align_static_df(
+                static_df, ids.map(unquote), id_col
+            )
+        static, static_cols = TimeSeriesDataset._extract_static_features(
+            static_df, id_col
+        )
 
         if "available_mask" in expected_temporal:
             exogs = ["available_mask", *exogs]
