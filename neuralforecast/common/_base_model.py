@@ -242,6 +242,9 @@ _RESTORABLE_TRAINER_KWARGS = frozenset(
 )
 _RESTORABLE_DATALOADER_KWARGS = frozenset({"drop_last", "pin_memory", "shuffle"})
 
+# Devices on which torch.optim.Adam(fused=True) is available.
+_FUSED_ADAM_DEVICES = ("cpu", "cuda", "mps", "xpu")
+
 # Hyperparameters a caller may re-supply at load time.
 _LOAD_OVERRIDES = ("loss", "valid_loss", "optimizer", "lr_scheduler")
 
@@ -1031,6 +1034,20 @@ class BaseModel(pl.LightningModule):
         np.random.seed(self.random_seed)
         random.seed(self.random_seed)
 
+    def _default_optimizer(self):
+        # Fused Adam is much faster per step; use it when every parameter can run it
+        # and fall back to the plain implementation if this torch build refuses.
+        params = list(self.parameters())
+        if params and all(
+            p.is_floating_point() and p.device.type in _FUSED_ADAM_DEVICES
+            for p in params
+        ):
+            try:
+                return torch.optim.Adam(params, lr=self.learning_rate, fused=True)
+            except (RuntimeError, TypeError):
+                pass
+        return torch.optim.Adam(params, lr=self.learning_rate)
+
     def configure_optimizers(self):
         if self.optimizer:
             optimizer_signature = inspect.signature(self.optimizer)
@@ -1047,7 +1064,7 @@ class BaseModel(pl.LightningModule):
                 warnings.warn(
                     "ignoring optimizer_kwargs as the optimizer is not specified"
                 )
-            optimizer = torch.optim.Adam(self.parameters(), lr=self.learning_rate)
+            optimizer = self._default_optimizer()
 
         lr_scheduler = {"frequency": 1, "interval": "step"}
         if self.lr_scheduler:
