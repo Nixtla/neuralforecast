@@ -692,11 +692,20 @@ class LocalFilesTimeSeriesDataset(BaseTimeSeriesDataset):
         ids = pd.Series(ids, name=id_col)
         if static_df is not None:
             # match static_df rows to the directories by id; partition directory
-            # names hold the URL-encoded string form of the id
+            # names hold the URL-encoded Arrow string form of the id (1.0 -> "1",
+            # False -> "false"), so cast the static ids to strings the same way
+            static_ids = static_df[id_col]
+            try:
+                arrow_ids = (
+                    static_ids.to_arrow()
+                    if hasattr(static_ids, "to_arrow")
+                    else pa.Array.from_pandas(static_ids)
+                )
+                str_ids = arrow_ids.cast(pa.string()).to_pylist()
+            except (pa.ArrowInvalid, pa.ArrowNotImplementedError, pa.ArrowTypeError):
+                str_ids = [str(uid) for uid in static_ids.to_list()]
             static_df = ufp.copy_if_pandas(static_df, deep=False)
-            static_df = ufp.assign_columns(
-                static_df, id_col, [str(uid) for uid in static_df[id_col].to_list()]
-            )
+            static_df = ufp.assign_columns(static_df, id_col, str_ids)
             static_df = TimeSeriesDataset._align_static_df(
                 static_df, ids.map(unquote), id_col
             )

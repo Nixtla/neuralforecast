@@ -3,6 +3,7 @@ from urllib.parse import unquote
 import numpy as np
 import pandas as pd
 import polars
+import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import torch
@@ -322,17 +323,35 @@ def test_static_df_ids_must_have_the_type_of_df_ids():
         TimeSeriesDataset.from_df(df=df, static_df=static_df)
 
 
+def _partition_names(ids):
+    # the string form pyarrow writes into partition directory names
+    return pa.Array.from_pandas(pd.Series(ids)).cast(pa.string()).to_pylist()
+
 
 @pytest.mark.parametrize("with_extra", [False, True], ids=["same_ids", "extra_id"])
 @pytest.mark.parametrize("order", ["sorted", "reversed"])
 @pytest.mark.parametrize(
-    "id_kind", ["str", "int", "pandas_categorical", "polars", "url_encoded"]
+    "id_kind",
+    [
+        "str",
+        "int",
+        "float",
+        "datetime",
+        "pandas_categorical",
+        "polars",
+        "url_encoded",
+    ],
 )
 def test_local_files_static_features_follow_the_directories(
     tmp_path, id_kind, order, with_extra
 ):
     if id_kind == "int":
         ids = list(range(12))
+    elif id_kind == "float":
+        # whole floats are written as "1", others as "2.5"
+        ids = [i + 0.5 if i % 2 else float(i) for i in range(12)]
+    elif id_kind == "datetime":
+        ids = list(pd.date_range("2024-01-01", periods=12, freq="7h"))
     elif id_kind == "url_encoded":
         ids = [f"s {i}" for i in range(12)]
     else:
@@ -350,7 +369,16 @@ def test_local_files_static_features_follow_the_directories(
     )
     if with_extra:
         extra = pd.DataFrame(
-            {"unique_id": [99 if id_kind == "int" else "extra"], "group": [-1.0]}
+            {
+                "unique_id": [
+                    {
+                        "int": 99,
+                        "float": 99.5,
+                        "datetime": pd.Timestamp("2030-01-01"),
+                    }.get(id_kind, "extra")
+                ],
+                "group": [-1.0],
+            }
         )
         static_df = pd.concat([static_df, extra], ignore_index=True)
     if id_kind == "pandas_categorical":
@@ -365,8 +393,8 @@ def test_local_files_static_features_follow_the_directories(
         directories, static_df=static_df
     )
 
-    str_ids = [str(uid) for uid in ids]
-    expected = [str_ids.index(unquote(path.split("=")[-1])) for path in directories]
+    names = _partition_names(ids)
+    expected = [names.index(unquote(path.split("=")[-1])) for path in directories]
     np.testing.assert_array_equal(dataset.static.numpy()[:, 0], expected)
     if id_kind == "polars":
         assert static_df.equals(original)
@@ -384,6 +412,21 @@ def test_local_files_static_df_must_cover_each_directory(tmp_path):
         LocalFilesTimeSeriesDataset.from_data_directories(
             directories, static_df=static_df
         )
+
+
+def test_local_files_static_features_with_bool_ids(tmp_path):
+    df = pd.DataFrame({"unique_id": [True, False], "ds": [1, 1], "y": [1.0, 2.0]})
+    df.to_parquet(tmp_path, partition_cols=["unique_id"], index=False)
+    directories = sorted(str(path) for path in tmp_path.iterdir())
+    static_df = pd.DataFrame({"unique_id": [True, False], "group": [1.0, 0.0]})
+
+    dataset = LocalFilesTimeSeriesDataset.from_data_directories(
+        directories, static_df=static_df
+    )
+
+    # directories are named unique_id=false and unique_id=true
+    np.testing.assert_array_equal(dataset.static.numpy()[:, 0], [0.0, 1.0])
+
 
 def test_eq_same_values(setup_data):
     temporal_df, sorted_temporal_df, unsorted_temporal_df = setup_data
