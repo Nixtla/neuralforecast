@@ -63,6 +63,18 @@ class TimeSeriesLoader(DataLoader):
             return torch.stack(batch, 0, out=out)
 
         elif isinstance(elem, Mapping):
+            # Series are stored unpadded; left-pad to the longest series in
+            # this batch so a long series does not inflate every batch.
+            batch = list(batch)
+            width = max(d["temporal"].shape[-1] for d in batch)
+            if any(d["temporal"].shape[-1] != width for d in batch):
+                padded = []
+                for d in batch:
+                    t = d["temporal"]
+                    if t.shape[-1] != width:
+                        t = torch.nn.functional.pad(t, (width - t.shape[-1], 0))
+                    padded.append({**d, "temporal": t})
+                batch = padded
             if elem["static"] is None:
                 return dict(
                     temporal=self.collate_fn([d["temporal"] for d in batch]),
@@ -199,17 +211,11 @@ class TimeSeriesDataset(BaseTimeSeriesDataset):
 
     def __getitem__(self, idx):
         if isinstance(idx, int):
-            # Parse temporal data and pad its left
-
-            temporal_size = (len(self.temporal_cols), self.max_size)
-            ts = self.temporal[self.indptr[idx] : self.indptr[idx + 1], :]
-            if temporal_size == (ts.shape[1], ts.shape[0]):
-                temporal = ts.permute(1, 0)
-            else:
-                temporal = torch.zeros(
-                    size=(len(self.temporal_cols), self.max_size), dtype=torch.float32
-                )
-                temporal[: len(self.temporal_cols), -len(ts) :] = ts.permute(1, 0)
+            # Parse temporal data
+            # Padding to the batch's longest series happens in the loader
+            temporal = self.temporal[self.indptr[idx] : self.indptr[idx + 1], :].permute(
+                1, 0
+            )
 
             # Add static data if available
             static = None if self.static is None else self.static[idx, :]
@@ -588,11 +594,7 @@ class LocalFilesTimeSeriesDataset(BaseTimeSeriesDataset):
         )
         data = self._as_torch_copy(data)
 
-        # Pad the temporal data to the left
-        temporal = torch.zeros(
-            size=(len(temporal_cols), self.max_size), dtype=torch.float32
-        )
-        temporal[: len(temporal_cols), -len(data) :] = data.permute(1, 0)
+        temporal = data.permute(1, 0)
 
         # Add static data if available
         static = None if self.static is None else self.static[idx, :]
