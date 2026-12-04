@@ -168,6 +168,28 @@ def test_sort_df_mask():
     np.testing.assert_almost_equal(dataset_full.max_size, dataset_1.max_size)
     np.testing.assert_almost_equal(dataset_full.indptr, dataset_1.indptr)
 
+def test_added_mask_uses_dataset_precision():
+    data = np.array([[1.5, np.nan], [2.25, 4.0]], dtype=np.float64)
+    cols = pd.Index(["y", "x"])
+    masked, names = TimeSeriesDataset._ensure_available_mask(data, cols)
+    assert masked.dtype == np.float32
+    assert list(names) == ["y", "x", "available_mask"]
+    np.testing.assert_array_equal(masked[:, :-1], data)
+    np.testing.assert_array_equal(masked[:, -1], [1, 1])
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_dataset_owns_temporal_input(dtype):
+    data = np.array([[1.5, 1], [2.25, 0]], dtype=dtype)
+    dataset = TimeSeriesDataset(
+        data, ["y", "available_mask"], np.array([0, 2]), y_idx=0
+    )
+    data[:] = -1
+    torch.testing.assert_close(
+        dataset.temporal, torch.tensor([[1.5, 1.0], [2.25, 0.0]])
+    )
+
+
 @pytest.fixture
 def temporal_df():
     n_static_features = 0
