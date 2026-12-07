@@ -426,9 +426,11 @@ def augment_calendar_df(df, freq="H"):
 
     Returns:
         Tuple[pd.DataFrame, List[str]]: Tuple of (augmented DataFrame, list of feature column names).
-    """
-    df = df.copy()
 
+    Raises:
+        ValueError: If `df` already has a column named like one of the calendar
+            features for `freq`.
+    """
     freq_map = {
         "Q": ["month"],
         "M": ["month"],
@@ -455,6 +457,7 @@ def augment_calendar_df(df, freq="H"):
             "adds as calendar features. Rename or drop them first."
         )
 
+    df = df.copy()
     ds_col = pd.to_datetime(df.ds.values)
     ds_data = np.vstack(
         [feat(ds_col) for feat in time_features_from_frequency_str(freq)]
