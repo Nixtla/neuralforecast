@@ -46,7 +46,8 @@ def test_data_module(setup_data):
 
     data = TimeSeriesDataModule(dataset=dataset, batch_size=batch_size, drop_last=True)
     for batch in data.train_dataloader():
-        assert batch["temporal"].shape == (batch_size, 2, 500)
+        assert batch["temporal"].shape[:2] == (batch_size, 2)
+        assert batch["temporal"].shape[2] <= dataset.max_size
         np.testing.assert_array_equal(batch["temporal_cols"], ["y", "available_mask"])
 
 
@@ -104,7 +105,8 @@ def test_static_features(setup_data):
     data = TimeSeriesDataModule(dataset=dataset, batch_size=batch_size, drop_last=True)
 
     for batch in data.train_dataloader():
-        assert batch["temporal"].shape == (batch_size, n_temporal_features + 2, 500)
+        assert batch["temporal"].shape[:2] == (batch_size, n_temporal_features + 2)
+        assert batch["temporal"].shape[2] <= dataset.max_size
         np.testing.assert_array_equal(
             batch["temporal_cols"],
             ["y"]
@@ -512,3 +514,51 @@ def test_local_files_dataset_raises_on_overlapping_chunks(tmp_path):
     )
     with pytest.raises(ValueError, match="overlap"):
         LocalFilesTimeSeriesDataset.from_data_directories([str(series_dir)])
+
+
+def _uneven_df():
+    lengths = {"a": 5, "b": 8, "c": 40, "d": 6}
+    return pd.concat(
+        pd.DataFrame(
+            {
+                "unique_id": uid,
+                "ds": pd.date_range("2024-01-01", periods=n, freq="D"),
+                "y": np.arange(1, n + 1, dtype=float),
+            }
+        )
+        for uid, n in lengths.items()
+    )
+
+
+def test_loader_pads_to_longest_series_in_batch():
+    dataset, *_ = TimeSeriesDataset.from_df(_uneven_df())
+    assert dataset.max_size == 40
+    # items are stored unpadded
+    assert [dataset[i]["temporal"].shape[-1] for i in range(4)] == [5, 8, 40, 6]
+    loader = TimeSeriesDataModule(dataset, batch_size=2, shuffle_train=False).train_dataloader()
+    widths = [b["temporal"].shape[-1] for b in loader]
+    assert widths == [8, 40]
+    # padding sits on the left and is masked out
+    batch = next(iter(loader))
+    mask_idx = batch["temporal_cols"].get_loc("available_mask")
+    assert batch["temporal"][0, mask_idx].tolist() == [0.0] * 3 + [1.0] * 5
+    assert batch["temporal"][1, mask_idx].tolist() == [1.0] * 8
+
+
+def test_local_files_loader_pads_to_longest_series_in_batch(tmp_path):
+    dirs = []
+    for uid, n in {"a": 5, "b": 8, "c": 40}.items():
+        d = tmp_path / f"unique_id={uid}"
+        d.mkdir()
+        pd.DataFrame(
+            {
+                "ds": pd.date_range("2024-01-01", periods=n, freq="D"),
+                "y": np.arange(1, n + 1, dtype=float),
+            }
+        ).to_parquet(d / "part-0.parquet")
+        dirs.append(str(d))
+    dataset = LocalFilesTimeSeriesDataset.from_data_directories(dirs)
+    assert dataset.max_size == 40
+    assert dataset[0]["temporal"].shape[-1] == 5
+    loader = TimeSeriesDataModule(dataset, batch_size=2, shuffle_train=False).train_dataloader()
+    assert [b["temporal"].shape[-1] for b in loader] == [8, 40]
