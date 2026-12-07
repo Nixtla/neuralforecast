@@ -72,6 +72,9 @@ class _BaseLoss(_SerializableLoss, torch.nn.Module):
         Shared by the distribution losses (`DistributionLoss`, `PMM`, `GMM` and
         `NBMM`), which call `_store_init_quantiles` in their constructor.
         """
+        if "_init_quantiles" not in self.__dict__:
+            # Losses unpickled from older checkpoints skip the constructor.
+            self._store_init_quantiles()
         if q is not None:
             self.quantiles = nn.Parameter(
                 torch.tensor(q, dtype=torch.float32), requires_grad=False
@@ -81,11 +84,17 @@ class _BaseLoss(_SerializableLoss, torch.nn.Module):
                 + [f"_ql{q_i}" for q_i in q]
                 + self.return_params * self.param_names
             )
-        else:
+        elif not self._has_init_quantiles():
             self.quantiles = nn.Parameter(
                 self._init_quantiles.clone(), requires_grad=False
             )
             self.output_names = list(self._init_output_names)
+
+    def _has_init_quantiles(self):
+        # Checkpoints from older versions keep the median first, so compare the
+        # quantiles as a set to keep their column order when nothing changed.
+        current = self.quantiles.detach().cpu().sort().values
+        return torch.equal(current, self._init_quantiles.cpu().sort().values)
 
 
 class BasePointLoss(_BaseLoss):
