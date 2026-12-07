@@ -8,6 +8,7 @@ import pandas as pd
 import pytest
 import torch
 
+from neuralforecast import NeuralForecast
 from neuralforecast._serialization import (
     registered_classes,
     TAG,
@@ -24,7 +25,8 @@ from neuralforecast._serialization import (
     save_tensors,
 )
 from neuralforecast.losses.pytorch import MAE, MQLoss, DistributionLoss
-from neuralforecast.models import TCN
+from neuralforecast.models import MLP, TCN
+from neuralforecast.utils import AirPassengersPanel
 
 polars = pytest.importorskip("polars", reason="polars parity is optional")
 
@@ -295,10 +297,6 @@ def test_updated_quantiles_are_saved_not_just_init_args():
     ids=["level", "quantiles"],
 )
 def test_predict_without_quantiles_keeps_trained_quantiles(tmp_path, loss_kwargs):
-    from neuralforecast import NeuralForecast
-    from neuralforecast.models import MLP
-    from neuralforecast.utils import AirPassengersPanel
-
     df = AirPassengersPanel[["unique_id", "ds", "y"]]
     model = MLP(
         h=12,

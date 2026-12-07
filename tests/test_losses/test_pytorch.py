@@ -59,6 +59,7 @@ def test_DistributionLoss_level():
     check = DistributionLoss(distribution="Normal", level=[80, 90])
     assert len(check.quantiles), 5
 
+
 @pytest.mark.parametrize(
     "loss",
     [
