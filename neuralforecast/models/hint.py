@@ -256,12 +256,11 @@ class HINT:
 
         num_samples = self.model.loss.num_samples
 
-        # Hack to get samples by simulating quantiles (samples will be ordered)
-        # Mysterious parsing associated to default [mean,quantiles] output
+        # Get samples by predicting evenly spaced quantiles (samples will be
+        # ordered), after the default [mean, quantiles] output
         quantiles_old = self.model.loss.quantiles
         names_old = self.model.loss.output_names
-        self.model.loss.quantiles = self.sample_quantiles
-        self.model.loss.output_names = ["1"] * (1 + num_samples)
+        data_module_kwargs.setdefault("quantiles", self.sample_quantiles.tolist())
         samples = self.model.predict(
             dataset=dataset,
             step_size=step_size,
