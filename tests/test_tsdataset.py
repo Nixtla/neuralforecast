@@ -512,3 +512,52 @@ def test_local_files_dataset_raises_on_overlapping_chunks(tmp_path):
     )
     with pytest.raises(ValueError, match="overlap"):
         LocalFilesTimeSeriesDataset.from_data_directories([str(series_dir)])
+
+
+def _to_df_cls(df, df_cls):
+    return polars.from_pandas(df) if df_cls is polars.DataFrame else df
+
+
+def _align_mask(new_df, df_cls):
+    df = pd.DataFrame(
+        {
+            "unique_id": "a",
+            "ds": pd.date_range("2024-01-01", periods=6, freq="D"),
+            "y": np.arange(6.0),
+            "available_mask": 1.0,
+        }
+    )
+    dataset, *_ = TimeSeriesDataset.from_df(_to_df_cls(df, df_cls))
+    aligned = dataset.align(
+        _to_df_cls(new_df, df_cls), id_col="unique_id", time_col="ds", target_col="y"
+    )
+    mask_idx = aligned.temporal_cols.get_loc("available_mask")
+    return aligned.temporal[:, mask_idx].tolist()
+
+
+@pytest.mark.parametrize(
+    "df_cls", [pd.DataFrame, polars.DataFrame], ids=["pandas", "polars"]
+)
+def test_align_keeps_user_available_mask(df_cls):
+    val_df = pd.DataFrame(
+        {
+            "unique_id": "a",
+            "ds": pd.date_range("2024-01-07", periods=4, freq="D"),
+            "y": [0.0, 7.0, 0.0, 9.0],
+            "available_mask": [0.0, 1.0, 0.0, 1.0],
+        }
+    )
+    assert _align_mask(val_df, df_cls) == [0.0, 1.0, 0.0, 1.0]
+
+
+@pytest.mark.parametrize(
+    "df_cls", [pd.DataFrame, polars.DataFrame], ids=["pandas", "polars"]
+)
+def test_align_fills_missing_available_mask(df_cls):
+    futr_df = pd.DataFrame(
+        {
+            "unique_id": "a",
+            "ds": pd.date_range("2024-01-07", periods=3, freq="D"),
+        }
+    )
+    assert _align_mask(futr_df, df_cls) == [1.0, 1.0, 1.0]
