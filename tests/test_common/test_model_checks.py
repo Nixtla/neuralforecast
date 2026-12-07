@@ -7,7 +7,12 @@ from neuralforecast.models import MLP
 
 
 # TimeLLM loads an LLM, so it is not tested (see test_timellm.py)
-@pytest.mark.parametrize("model", [v for k,v in MODEL_FILENAME_DICT.items() if 'auto' not in k and k != 'timellm'])
+MODELS = [
+    v for k, v in MODEL_FILENAME_DICT.items() if "auto" not in k and k != "timellm"
+]
+
+
+@pytest.mark.parametrize("model", MODELS, ids=lambda m: m.__name__)
 def test_model_checks(model):
     check_model(model, checks=["losses"])
 
