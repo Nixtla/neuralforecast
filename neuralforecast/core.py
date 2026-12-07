@@ -740,16 +740,25 @@ class NeuralForecast:
         temporal_cols = [target_col] + [
             c for c in df.columns if c not in (id_col, time_col, target_col)
         ]
+        available_mask = None
         if "available_mask" in temporal_cols:
-            available_mask = df["available_mask"].to_numpy().astype(bool)
-        else:
-            available_mask = np.full(df.shape[0], True)
+            available_mask = df["available_mask"].to_numpy().astype(bool, copy=False)
 
-        df_to_check = ufp.filter_with_mask(df, available_mask)
+        def has_missing(series, mask=None):
+            missing = (
+                series.isna()
+                if isinstance(series, pd.Series)
+                else ufp.is_nan_or_none(series)
+            )
+            if not missing.any():
+                return False
+            return mask is None or (missing.to_numpy() & mask).any()
 
         if "sample_weight" in temporal_cols:
-            sw_vals = df_to_check["sample_weight"]
-            if ufp.is_nan_or_none(sw_vals).any():
+            sw_vals = df["sample_weight"]
+            if available_mask is not None:
+                sw_vals = ufp.filter_with_mask(sw_vals, available_mask)
+            if has_missing(sw_vals):
                 raise ValueError("sample_weight column contains NaN values.")
             if (sw_vals.to_numpy() < 0).any():
                 raise ValueError("sample_weight column must be non-negative.")
@@ -757,12 +766,12 @@ class NeuralForecast:
         for col in temporal_cols:
             if col == "sample_weight":
                 continue
-            if ufp.is_nan_or_none(df_to_check[col]).any():
+            if has_missing(df[col], available_mask):
                 cols_with_nans.append(col)
 
         if static_df is not None:
             for col in [x for x in static_df.columns if x != id_col]:
-                if ufp.is_nan_or_none(static_df[col]).any():
+                if has_missing(static_df[col]):
                     cols_with_nans.append(col)
 
         if cols_with_nans:
