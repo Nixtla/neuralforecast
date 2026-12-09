@@ -2,6 +2,7 @@ __all__ = ['NeuralForecast']
 
 
 import functools
+import inspect
 import io
 import json
 import os
@@ -443,6 +444,36 @@ def _load_v1_dataset(path, files, allow_pickle):
     _warn_pickle(target)
     with fsspec.open(target, "rb") as f:
         return pickle.load(f)
+
+
+_RESERVED_EXPLAINER_KWARGS = {
+    "inputs",
+    "baselines",
+    "target",
+    "additional_forward_args",
+    "return_convergence_delta",
+    "feature_mask",
+}
+
+
+def _validate_explainer_kwargs(explainer_class, explainer_kwargs):
+    reserved = sorted(_RESERVED_EXPLAINER_KWARGS.intersection(explainer_kwargs))
+    if reserved:
+        raise ValueError(
+            f"The explainer_kwargs keys {reserved} are reserved because "
+            "NeuralForecast builds the inputs itself and relies on Captum's defaults."
+        )
+    params = inspect.signature(explainer_class.attribute).parameters
+    accepted = set(params) - _RESERVED_EXPLAINER_KWARGS - {"self"}
+    unknown = sorted(set(explainer_kwargs) - accepted)
+    if unknown:
+        name = explainer_class.__name__
+        hint = (
+            f"Accepted keys are: {sorted(accepted)}."
+            if accepted
+            else f"{name} takes no extra arguments."
+        )
+        raise ValueError(f"Unknown explainer_kwargs for {name}: {unknown}. {hint}")
 
 
 _type2scaler = {
@@ -2069,6 +2100,7 @@ class NeuralForecast:
         engine=None,
         level: Optional[List[Union[int, float]]] = None,
         quantiles: Optional[List[float]] = None,
+        explainer_kwargs: Optional[dict] = None,
         **data_kwargs,
     ):
         """(BETA) - Explain with core.NeuralForecast.
@@ -2090,6 +2122,12 @@ class NeuralForecast:
             engine (spark session): Distributed engine for inference. Only used if df is a spark dataframe or if fit was called on a spark dataframe.
             level (list of ints or floats, optional): Confidence levels between 0 and 100.
             quantiles (list of floats, optional): Alternative to level, target quantiles to predict.
+            explainer_kwargs (dict, optional): Keyword arguments passed to the Captum
+                explainer's `attribute` method, for example `n_steps` or
+                `internal_batch_size` for IntegratedGradients, and
+                `perturbations_per_eval` or `n_samples` for ShapleyValueSampling.
+                Keys that NeuralForecast sets itself, such as `inputs` and
+                `baselines`, raise a `ValueError`.
             data_kwargs (kwargs): Extra arguments to be passed to the dataset within each model.
 
         Returns:
@@ -2097,6 +2135,13 @@ class NeuralForecast:
             predictions for all fitted `models`.
             explanations (dict): Dictionary of explanations for the predictions.
         """
+        if explainer_kwargs is None:
+            explainer_kwargs = {}
+        elif not isinstance(explainer_kwargs, dict):
+            raise TypeError("explainer_kwargs must be a dict or None.")
+        else:
+            explainer_kwargs = explainer_kwargs.copy()
+
         warnings.warn("This function is beta and subject to change.")
 
         if h is None:
@@ -2125,6 +2170,9 @@ class NeuralForecast:
             raise ValueError(
                 f"Explainer {explainer} is not supported. Supported explainers are: {all_explainers}."
             )
+
+        explainer_class = captum.attr.__dict__[explainer]
+        _validate_explainer_kwargs(explainer_class, explainer_kwargs)
 
         models_to_explain = []
         skipped_models = []
@@ -2239,7 +2287,8 @@ class NeuralForecast:
         self.models = models_to_explain
 
         explainer_config = {
-            "explainer": captum.attr.__dict__[explainer],
+            "explainer": explainer_class,
+            "explainer_kwargs": explainer_kwargs,
             "horizons": horizons,
             "output_index": outputs,
             "series": series,
