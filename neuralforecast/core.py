@@ -35,7 +35,7 @@ from neuralforecast._serialization import (
     load_tensors,
     save_tensors,
 )
-from neuralforecast.common.enums import ExplainerEnum
+from neuralforecast.common.enums import ALL_EXPLAINERS, ExplainerEnum
 from neuralforecast.models import (
     GRU,
     KAN,
@@ -83,6 +83,7 @@ from neuralforecast.utils import (
     DEFAULT_QUANTILE_GRID,
     PredictionIntervals,
     VALID_SIMULATION_METHODS,
+    _format_level,
     get_prediction_interval_method,
     level_to_quantiles,
     quantiles_to_level,
@@ -2080,8 +2081,8 @@ class NeuralForecast:
             )
         if not hasattr(captum.attr, explainer):
             raise ValueError(f"Explainer {explainer} is not available in captum.")
-        if explainer not in ExplainerEnum.AllExplainers:
-            all_explainers = ", ".join(ExplainerEnum.AllExplainers)
+        if explainer not in ALL_EXPLAINERS:
+            all_explainers = ", ".join(ALL_EXPLAINERS)
             raise ValueError(
                 f"Explainer {explainer} is not supported. Supported explainers are: {all_explainers}."
             )
@@ -2155,7 +2156,7 @@ class NeuralForecast:
             error_msg = "No models support explanations with the current configuration. "
             if any(model.RECURRENT for model in self.models) and explainer == ExplainerEnum.IntegratedGradients:
                 error_msg += (
-                    f"{ExplainerEnum.IntegratedGradients} is not compatible with recurrent models. "
+                    f"{ExplainerEnum.IntegratedGradients.value} is not compatible with recurrent models. "
                     "Either set recurrent=False or use a different explainer. "
                 )
             error_msg += (
@@ -3289,14 +3290,9 @@ class NeuralForecast:
     @staticmethod
     def _get_column_name(model_name, quantile, has_level) -> str:
         if not has_level:
-            col_name = f"{model_name}_ql{quantile}"
-        elif quantile < 0.5:
-            level_lo = int(round(100 - 200 * quantile))
-            col_name = f"{model_name}-lo-{level_lo}"
-        elif quantile > 0.5:
-            level_hi = int(round(100 - 200 * (1 - quantile)))
-            col_name = f"{model_name}-hi-{level_hi}"
-        else:
-            col_name = f"{model_name}-median"
-
-        return col_name
+            return f"{model_name}_ql{quantile}"
+        if quantile == 0.5:
+            return f"{model_name}-median"
+        level = _format_level(100 - 200 * min(quantile, 1 - quantile))
+        side = "lo" if quantile < 0.5 else "hi"
+        return f"{model_name}-{side}-{level}"
