@@ -446,6 +446,36 @@ def _load_v1_dataset(path, files, allow_pickle):
         return pickle.load(f)
 
 
+_RESERVED_EXPLAINER_KWARGS = {
+    "inputs",
+    "baselines",
+    "target",
+    "additional_forward_args",
+    "return_convergence_delta",
+    "feature_mask",
+}
+
+
+def _validate_explainer_kwargs(explainer_class, explainer_kwargs):
+    reserved = sorted(_RESERVED_EXPLAINER_KWARGS.intersection(explainer_kwargs))
+    if reserved:
+        raise ValueError(
+            f"The explainer_kwargs keys {reserved} are reserved because "
+            "NeuralForecast builds the inputs itself and relies on Captum's defaults."
+        )
+    params = inspect.signature(explainer_class.attribute).parameters
+    accepted = set(params) - _RESERVED_EXPLAINER_KWARGS - {"self"}
+    unknown = sorted(set(explainer_kwargs) - accepted)
+    if unknown:
+        name = explainer_class.__name__
+        hint = (
+            f"Accepted keys are: {sorted(accepted)}."
+            if accepted
+            else f"{name} takes no extra arguments."
+        )
+        raise ValueError(f"Unknown explainer_kwargs for {name}: {unknown}. {hint}")
+
+
 _type2scaler = {
     "standard": LocalStandardScaler,
     "robust": lambda: LocalRobustScaler(scale="mad"),
@@ -2092,7 +2122,12 @@ class NeuralForecast:
             engine (spark session): Distributed engine for inference. Only used if df is a spark dataframe or if fit was called on a spark dataframe.
             level (list of ints or floats, optional): Confidence levels between 0 and 100.
             quantiles (list of floats, optional): Alternative to level, target quantiles to predict.
-            explainer_kwargs (dict, optional): Keyword arguments passed to the selected Captum explainer's `attribute` method. For example, use `n_steps` or `internal_batch_size` with `IntegratedGradients`, and `perturbations_per_eval` or `n_samples` with `ShapleyValueSampling`. The keys `inputs`, `baselines`, `target`, `additional_forward_args`, `return_convergence_delta`, and `feature_mask` are reserved because NeuralForecast builds the inputs itself and relies on Captum's defaults for zero baselines, one scalar output per call, and attributions-only returns.
+            explainer_kwargs (dict, optional): Keyword arguments passed to the Captum
+                explainer's `attribute` method, for example `n_steps` or
+                `internal_batch_size` for IntegratedGradients, and
+                `perturbations_per_eval` or `n_samples` for ShapleyValueSampling.
+                Keys that NeuralForecast sets itself, such as `inputs` and
+                `baselines`, raise a `ValueError`.
             data_kwargs (kwargs): Extra arguments to be passed to the dataset within each model.
 
         Returns:
@@ -2136,43 +2171,8 @@ class NeuralForecast:
                 f"Explainer {explainer} is not supported. Supported explainers are: {all_explainers}."
             )
 
-        reserved_keys = {
-            "inputs",
-            "baselines",
-            "target",
-            "additional_forward_args",
-            "return_convergence_delta",
-            "feature_mask",
-        }
-        provided_reserved_keys = sorted(reserved_keys.intersection(explainer_kwargs))
-        if provided_reserved_keys:
-            raise ValueError(
-                f"The explainer_kwargs keys {provided_reserved_keys} are reserved because NeuralForecast builds the inputs itself and relies on Captum's defaults."
-            )
-
         explainer_class = captum.attr.__dict__[explainer]
-        attribute_parameters = inspect.signature(
-            explainer_class.attribute
-        ).parameters.values()
-        accepts_var_kwargs = any(
-            parameter.kind == inspect.Parameter.VAR_KEYWORD
-            for parameter in attribute_parameters
-        )
-        accepted_keys = {
-            parameter.name
-            for parameter in attribute_parameters
-            if parameter.kind
-            in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
-        } - reserved_keys - {"self"}
-        if not accepts_var_kwargs:
-            unknown_keys = sorted(
-                set(explainer_kwargs) - accepted_keys, key=lambda key: str(key)
-            )
-            if unknown_keys:
-                raise ValueError(
-                    f"Unknown explainer_kwargs for {explainer_class.__name__}: {unknown_keys}. "
-                    f"Accepted keys are: {sorted(accepted_keys)}."
-                )
+        _validate_explainer_kwargs(explainer_class, explainer_kwargs)
 
         models_to_explain = []
         skipped_models = []

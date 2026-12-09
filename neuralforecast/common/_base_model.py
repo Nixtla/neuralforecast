@@ -3399,7 +3399,9 @@ class BaseModel(pl.LightningModule):
                             output_index=output_idx,
                         )
                     attributor = self.explainer_config["explainer"](forward_fn)
-                    attributions = attributor.attribute(input_batch, **explainer_kwargs)
+                    attributions = attributor.attribute(
+                        input_batch, **explainer_kwargs
+                    )
 
                     if self.MULTIVARIATE:
                         insample_explanations[:, i, j, k, :, :, 0] = attributions[0]

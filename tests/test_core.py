@@ -1,3 +1,4 @@
+import functools
 import gc
 import os
 import platform
@@ -2754,9 +2755,7 @@ def test_level_column_names_match_across_paths(setup_airplane_data, level):
 
 
 def test_explainability_forwards_explainer_kwargs(monkeypatch):
-    import captum
-    import functools
-
+    captum_attr = pytest.importorskip("captum.attr")
     df = (
         AirPassengersPanel.groupby("unique_id")
         .head(16)[["unique_id", "ds", "y"]]
@@ -2776,7 +2775,7 @@ def test_explainability_forwards_explainer_kwargs(monkeypatch):
     )
     nf.fit(df=df)
 
-    original_attribute = captum.attr.IntegratedGradients.attribute
+    original_attribute = captum_attr.IntegratedGradients.attribute
     received_kwargs = []
 
     @functools.wraps(original_attribute)
@@ -2785,7 +2784,7 @@ def test_explainability_forwards_explainer_kwargs(monkeypatch):
         return original_attribute(self, inputs, **kwargs)
 
     monkeypatch.setattr(
-        captum.attr.IntegratedGradients, "attribute", recording_attribute
+        captum_attr.IntegratedGradients, "attribute", recording_attribute
     )
     explainer_kwargs = {"n_steps": 2, "method": "riemann_middle"}
 
