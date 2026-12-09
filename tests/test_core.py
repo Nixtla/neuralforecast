@@ -1,9 +1,12 @@
+import gc
 import os
 import platform
 import shutil
 import sys
 import tempfile
 import warnings
+import weakref
+from copy import deepcopy
 from datetime import date
 from pathlib import Path
 from unittest.mock import patch
@@ -264,10 +267,70 @@ def test_cross_validation_without_df_uses_stored_dataset(
     nf = NeuralForecast(models=models, freq=freq, local_scaler_type=local_scaler_type)
     nf.fit(df, **col_kwargs)
     # use_init_models resets to the same seeded weights before each run
-    cv_with_df = nf.cross_validation(df, use_init_models=True, **col_kwargs)
+    # Start from the dataset prepared by fit, including its full-history scalers.
     # No column kwargs here: the stored dataset's column names must be preserved.
     cv_no_df = nf.cross_validation(use_init_models=True)
+    cv_with_df = nf.cross_validation(df, use_init_models=True, **col_kwargs)
     assert_frame_equal(cv_no_df, cv_with_df)
+
+
+def test_cross_validation_local_scaler_ignores_test_targets():
+    df = generate_series(2, min_length=30, max_length=40, equal_ends=True)
+    shifted = df.copy()
+    test_rows = df.groupby("unique_id", observed=True).tail(5).index
+    shifted.loc[test_rows, "y"] += 1000
+
+    def run(data):
+        model = MLP(
+            h=3, input_size=6, max_steps=2, val_check_steps=1,
+            scaler_type="identity", accelerator="cpu", logger=False,
+            enable_progress_bar=False,
+        )
+        nf = NeuralForecast(models=[model], freq="D", local_scaler_type="standard")
+        cv = nf.cross_validation(data, n_windows=2, step_size=2, val_size=3)
+        first = cv.groupby("unique_id", observed=True).head(3)
+        fitted = nf.models[0]
+        return fitted.train_trajectories, fitted.valid_trajectories, first.MLP
+
+    before, after = run(df), run(shifted)
+    for original, perturbed in zip(before, after):
+        np.testing.assert_array_equal(original, perturbed)
+
+
+def test_cross_validation_local_scaler_round_trip():
+    df = generate_series(2, min_length=30, max_length=40, equal_ends=True)
+    long_series, short_series = (g for _, g in df.groupby("unique_id", observed=True))
+    df = pd.concat([long_series, short_series.tail(8)])
+    model = MLP(
+        h=3, input_size=6, max_steps=1, accelerator="cpu",
+        enable_progress_bar=False, logger=False,
+    )
+    nf = NeuralForecast(models=[model], freq="D", local_scaler_type="standard")
+    cv = nf.cross_validation(df, n_windows=None, test_size=9, step_size=3)
+    scaled = nf.dataset.temporal[:, nf.dataset.y_idx].numpy().copy()
+    expected = df.sort_values(["unique_id", "ds"]).y.to_numpy()
+    cutoffs = cv.groupby("unique_id", observed=True).cutoff.min()
+    for uid, start, end in zip(nf.uids, nf.dataset.indptr[:-1], nf.dataset.indptr[1:]):
+        history = df.loc[(df.unique_id == uid) & (df.ds <= cutoffs[uid]), "y"]
+        standardized = (expected[start:end] - history.mean()) / history.std(ddof=0)
+        np.testing.assert_allclose(scaled[start:end], standardized, atol=1e-5)
+    restored = nf._scalers_target_inverse_transform(scaled[:, None], nf.dataset.indptr)
+    np.testing.assert_allclose(restored[:, 0], expected, atol=1e-5)
+
+
+def test_fit_with_prediction_intervals_keeps_full_history_scaling():
+    # The conformal backtest scales on pre-cutoff history; the final fit must not.
+    df = generate_series(2, min_length=40, max_length=40, equal_ends=True)
+    model = MLP(
+        h=3, input_size=6, max_steps=1, accelerator="cpu",
+        enable_progress_bar=False, logger=False,
+    )
+    nf = NeuralForecast(models=[model], freq="D", local_scaler_type="standard")
+    nf.fit(df, prediction_intervals=PredictionIntervals(n_windows=2))
+    scaled = nf.dataset.temporal[:, nf.dataset.y_idx].numpy()
+    y = df.groupby("unique_id", observed=True).y
+    expected = np.concatenate([(g - g.mean()) / g.std(ddof=0) for _, g in y])
+    np.testing.assert_allclose(scaled, expected, atol=1e-5)
 
 
 # test cross_validation with refit
@@ -1040,6 +1103,44 @@ def test_predict_insample_diff_lengths(setup_models_for_insample):
     assert len(forecasts) == expected_size, (
         f"Shape mismatch in predict_insample: {len(forecasts)=}, {expected_size=}"
     )
+
+
+@pytest.mark.parametrize("step_size", [1, 3])
+def test_predict_insample_batches_series_by_length(step_size):
+    # Lengths alternate, so batching by length has to put the rows back in order.
+    lengths = [60, 80, 60, 80, 75]
+    df = pd.concat(
+        [
+            pd.DataFrame(
+                {
+                    "unique_id": f"id_{i}",
+                    "ds": pd.date_range("2000-01-01", periods=n, freq="D"),
+                    "y": np.sin(np.arange(n) / (i + 2)) + i,
+                }
+            )
+            for i, n in enumerate(lengths)
+        ]
+    )
+    nf = NeuralForecast(
+        models=[MLP(h=7, input_size=14, max_steps=2, scaler_type=None)], freq="D"
+    )
+    nf.fit(df)
+
+    model = nf.models[0]
+    with patch.object(model, "predict", wraps=model.predict) as predict:
+        batched = nf.predict_insample(step_size=step_size)
+    assert predict.call_count == len(set(lengths))
+
+    # Each series must get the same predictions as when it is predicted alone.
+    for uid, series_df in df.groupby("unique_id"):
+        nf_single = deepcopy(nf)
+        nf_single.dataset, nf_single.uids, _, nf_single.ds = (
+            TimeSeriesDataset.from_df(series_df)
+        )
+        single = nf_single.predict_insample(step_size=step_size)
+        expected = batched[batched["unique_id"] == uid].reset_index(drop=True)
+        pd.testing.assert_frame_equal(single, expected, rtol=1e-5, atol=1e-5)
+
 
 @pytest.mark.parametrize("step_size, test_size", [(7, 0), (9, 0), (7, 5), (9, 5)])
 def test_predict_insample_step_size(setup_airplane_data, step_size, test_size):
@@ -1895,6 +1996,9 @@ def test_fit_accepts_loader_args_in_dataloader_kwargs(explicit):
         input_size=24,
         max_steps=2,
         val_check_steps=1,
+        # AirPassengersPanel has 2 series: a larger batch with drop_last=True would
+        # drop the only training batch.
+        batch_size=1,
         drop_last_loader=not explicit,
         dataloader_kwargs=dict(loader_kwargs),
         enable_progress_bar=False,
@@ -3276,6 +3380,36 @@ def test_loss_valid_loss_quantiles_mismatch_raises(loss, valid_loss):
         NeuralForecast(models=[model], freq="M")
 
 
+@pytest.mark.parametrize("method", ["predict", "decompose"])
+@pytest.mark.parametrize("fail", [False, True], ids=["success", "failure"])
+def test_predict_releases_dataset(setup_airplane_data, monkeypatch, fail, method):
+    train_df, _ = setup_airplane_data
+    model = NLinear(h=12, input_size=24, accelerator="cpu", logger=False)
+
+    if fail:
+
+        def fail_forward(*args, **kwargs):
+            raise RuntimeError("prediction interrupted")
+
+        monkeypatch.setattr(model, "forward", fail_forward)
+
+    def predict():
+        dataset, *_ = TimeSeriesDataset.from_df(train_df)
+        if fail:
+            with pytest.raises(RuntimeError, match="prediction interrupted"):
+                getattr(model, method)(dataset)
+        else:
+            predictions = getattr(model, method)(dataset)
+            assert predictions.size > 0
+            assert np.isfinite(predictions).all()
+        return weakref.ref(dataset)
+
+    dataset_ref = predict()
+    gc.collect()
+    assert dataset_ref() is None
+    assert model.trainer.predict_loop.predictions == []
+
+
 def test_trainer_caching(setup_airplane_data):
     """Trainer is reused across predict calls and invalidated when kwargs change."""
     AirPassengersPanel_train, _ = setup_airplane_data
@@ -3334,3 +3468,56 @@ def test_predict_insample_uses_correct_static_per_series():
     b = ins[ins["unique_id"] == "B"]["NHITS"].to_numpy()
     # Same history, different static -> predictions must differ once static is aligned.
     assert not np.allclose(a, b), "series B was predicted with series A's static features"
+
+
+def _masked_gap_panel(gap_rows=(50, 55)):
+    df = AirPassengersPanel[["unique_id", "ds", "y"]].copy()
+    df["available_mask"] = 1
+    gap = df.groupby("unique_id").cumcount().between(*gap_rows)
+    df.loc[gap, "y"] = np.nan
+    df.loc[gap, "available_mask"] = 0
+    return df
+
+
+def _fit_masked(df, scaler, freq="ME"):
+    model = NHITS(
+        h=12,
+        input_size=24,
+        max_steps=2,
+        accelerator="cpu",
+        enable_progress_bar=False,
+        logger=False,
+    )
+    nf = NeuralForecast(models=[model], freq=freq, local_scaler_type=scaler)
+    nf.fit(df)
+    return nf
+
+
+# NaNs in rows with available_mask = 0 pass the NaN check and must not reach
+# the scalers or the loss
+@pytest.mark.parametrize("scaler", [None, "standard"])
+@pytest.mark.parametrize("backend", ["pandas", "polars"])
+def test_masked_nans_are_filled(scaler, backend):
+    df = _masked_gap_panel()
+    if backend == "polars":
+        nf = _fit_masked(polars.from_pandas(df), scaler, freq="1mo")
+    else:
+        nf = _fit_masked(df, scaler)
+    col = nf.dataset.temporal_cols.get_loc("y")
+    assert not torch.isnan(nf.dataset.temporal[:, col]).any()
+
+
+def test_local_scaler_ignores_masked_rows():
+    df = _masked_gap_panel()
+    nf = _fit_masked(df, "standard")
+    observed = df[df["available_mask"] == 1].groupby("unique_id")["y"]
+    expected = np.column_stack([observed.mean(), observed.std(ddof=0)])
+    np.testing.assert_allclose(nf.scalers_["y"].stats_, expected, rtol=1e-5)
+
+
+def test_fully_masked_series_fits():
+    df = _masked_gap_panel()
+    first = df["unique_id"] == df["unique_id"].iloc[0]
+    df.loc[first, "available_mask"] = 0
+    nf = _fit_masked(df, "standard")
+    assert not torch.isnan(nf.dataset.temporal).any()

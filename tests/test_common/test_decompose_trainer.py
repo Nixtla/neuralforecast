@@ -52,6 +52,11 @@ def _patch(monkeypatch, trainer_cls, device_count):
         "neuralforecast.common._base_model.TimeSeriesDataModule", _DataModule
     )
     monkeypatch.setattr("neuralforecast.common._base_model.pl.Trainer", trainer_cls)
+    # The stand-in trainers hold no prediction data to release.
+    monkeypatch.setattr(
+        "neuralforecast.common._base_model.BaseModel._release_predict_data",
+        lambda self, trainer: None,
+    )
     monkeypatch.setattr(
         "neuralforecast.common._base_model.torch.cuda.device_count",
         lambda: device_count,
