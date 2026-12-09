@@ -475,6 +475,8 @@ class BaseModel(pl.LightningModule):
         # Window statistics kept for distribution outputs by _keep_window_stats
         self._distribution_output_scale = (None, None)
         self.train_trajectories: List = []
+        self._pending_train_losses: List = []
+        self._pending_window_checks: List = []
         self.valid_trajectories: List = []
 
         # Optimization
@@ -853,9 +855,8 @@ class BaseModel(pl.LightningModule):
         # unseen categories to the mean of the learned category embeddings.
         out = emb(idx)
         is_oov = idx == 0
-        if not is_oov.any():
-            # No unseen categories in this batch: skip the mean.
-            return out
+        # Always take the mean: checking `is_oov.any()` first would force a
+        # host-device sync on every step.
         oov = emb.weight[1:].mean(dim=0)
         return torch.where(is_oov.unsqueeze(-1), oov, out)
 
@@ -1374,12 +1375,7 @@ class BaseModel(pl.LightningModule):
             static = batch.get("static", None)
             static_cols = batch.get("static_cols", None)
 
-            # Protection of empty windows
-            if final_condition.sum() == 0:
-                raise Exception("No windows available for training")
-
-            final_condition = torch.nonzero(final_condition).squeeze(-1)
-
+            # Boolean mask over windows; training_step turns it into indices.
             return windows, static, static_cols, final_condition, sample_weight_windows, temporal_cols
 
         elif step in ["predict", "val"]:
@@ -2423,22 +2419,35 @@ class BaseModel(pl.LightningModule):
         windows_temporal, static, static_cols, final_condition, sample_weight_windows, temporal_cols = (
             self._create_windows(batch, step="train")
         )
-        final_condition = self._shard_multivariate_windows(final_condition)
-        n_windows = len(final_condition)
-        if self.windows_batch_size is not None:
-            if n_windows < self.windows_batch_size:
-                w_idxs = torch.randint(
-                    0,
-                    n_windows,
-                    size=(self.windows_batch_size,),
-                    device=windows_temporal.device,
-                )
-            else:
-                w_idxs = torch.randperm(n_windows, device=windows_temporal.device)[
-                    : self.windows_batch_size
-                ]
+        valid_windows = final_condition
+        self._pending_window_checks.append(valid_windows.any())
+        if self.windows_batch_size is not None and not self._shards_windows():
+            # Sample without materializing the valid indices, which would read
+            # their count on the host.
+            final_condition = self._sample_valid_windows(
+                valid_windows, self.windows_batch_size
+            )
+            w_idxs = torch.arange(
+                self.windows_batch_size, device=windows_temporal.device
+            )
         else:
-            w_idxs = torch.arange(n_windows, device=windows_temporal.device)
+            final_condition = torch.nonzero(valid_windows).squeeze(-1)
+            final_condition = self._shard_multivariate_windows(final_condition)
+            n_windows = len(final_condition)
+            if self.windows_batch_size is not None:
+                if n_windows < self.windows_batch_size:
+                    w_idxs = torch.randint(
+                        0,
+                        n_windows,
+                        size=(self.windows_batch_size,),
+                        device=windows_temporal.device,
+                    )
+                else:
+                    w_idxs = torch.randperm(n_windows, device=windows_temporal.device)[
+                        : self.windows_batch_size
+                    ]
+            else:
+                w_idxs = torch.arange(n_windows, device=windows_temporal.device)
         windows = self._sample_windows(
             windows_temporal=windows_temporal,
             static=static,
@@ -2492,23 +2501,10 @@ class BaseModel(pl.LightningModule):
                 y=outsample_y, y_hat=output, y_insample=insample_y, mask=outsample_mask
             )
 
-        if torch.isnan(loss):
-            print("Model Parameters", self.hparams)
-            print("insample_y", torch.isnan(insample_y).sum())
-            print("outsample_y", torch.isnan(outsample_y).sum())
-            raise Exception("Loss is NaN, training stopped.")
-
-        if torch.isinf(loss):
-            # Under mixed precision an overflowed loss is
-            # expected and GradScaler recovers by skipping the step. Without it
-            # the parameters turn to NaN and the check above stops training.
-            warnings.warn(
-                f"Training loss is infinite ({loss.item()}). The model is "
-                "diverging; check the learning rate, the scaler and the input "
-                "data for extreme values."
-            )
-
-        train_loss_log = loss.detach().item()
+        # Keep the loss on the device: reading it on the host here would stall
+        # the device every step. The NaN/inf checks and `train_trajectories`
+        # are resolved in batches by `_flush_train_losses`.
+        train_loss_log = loss.detach()
         self.log(
             "train_loss",
             train_loss_log,
@@ -2516,11 +2512,72 @@ class BaseModel(pl.LightningModule):
             prog_bar=True,
             on_epoch=True,
         )
-        self.train_trajectories.append((self.global_step, train_loss_log))
+        self._pending_train_losses.append((self.global_step, train_loss_log))
 
         self.h = self.horizon_backup
 
         return loss
+
+    def _shards_windows(self):
+        return (
+            self.MULTIVARIATE
+            and self._trainer is not None
+            and self.trainer.world_size > 1
+        )
+
+    @staticmethod
+    def _sample_valid_windows(valid, n_samples):
+        """Draw `n_samples` indices of valid windows without a host sync.
+
+        Valid windows are drawn without replacement. When there are fewer
+        valid windows than `n_samples`, the rest is drawn with replacement.
+        """
+        n_valid = valid.sum()
+        # Random keys, with invalid windows sorted last.
+        keys = torch.rand(valid.shape, device=valid.device).masked_fill(~valid, 2.0)
+        order = keys.topk(min(n_samples, valid.numel()), largest=False).indices
+        pos = torch.arange(n_samples, device=valid.device)
+        extra = (torch.rand(n_samples, device=valid.device) * n_valid).long()
+        return order[torch.where(pos < n_valid, pos, extra)]
+
+    def on_train_start(self):
+        self._pending_train_losses = []
+        self._pending_window_checks = []
+
+    def on_train_batch_end(self, outputs, batch, batch_idx):
+        if len(self._pending_train_losses) >= self.trainer.log_every_n_steps:
+            self._flush_train_losses()
+
+    def on_train_end(self):
+        self._flush_train_losses()
+
+    def _flush_train_losses(self):
+        if not self._pending_train_losses:
+            return
+        steps, losses = zip(*self._pending_train_losses)
+        self._pending_train_losses = []
+        has_windows = torch.stack(self._pending_window_checks).all()
+        self._pending_window_checks = []
+        # One host-device sync for the whole batch of steps.
+        values = torch.stack(losses).float().cpu().tolist()
+        if not has_windows:
+            raise Exception("No windows available for training")
+        self.train_trajectories.extend(zip(steps, values))
+
+        if any(math.isnan(v) for v in values):
+            print("Model Parameters", self.hparams)
+            raise Exception("Loss is NaN, training stopped.")
+
+        inf_values = [v for v in values if math.isinf(v)]
+        if inf_values:
+            # Under mixed precision an overflowed loss is
+            # expected and GradScaler recovers by skipping the step. Without it
+            # the parameters turn to NaN and the check above stops training.
+            warnings.warn(
+                f"Training loss is infinite ({inf_values[0]}). The model is "
+                "diverging; check the learning rate, the scaler and the input "
+                "data for extreme values."
+            )
 
     def validation_step(self, batch, batch_idx):
         if self.val_size == 0:

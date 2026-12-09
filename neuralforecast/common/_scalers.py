@@ -98,7 +98,7 @@ def minmax_statistics(x, mask, eps=1e-6, dim=-1):
 
     # x_range and prevent division by zero
     x_range = x_max - x_min
-    x_range[x_range == 0] = 1.0
+    x_range = torch.where(x_range == 0, 1.0, x_range)
     x_range = x_range + eps
     return x_min, x_range
 
@@ -139,7 +139,7 @@ def minmax1_statistics(x, mask, eps=1e-6, dim=-1):
 
     # x_range and prevent division by zero
     x_range = x_max - x_min
-    x_range[x_range == 0] = 1.0
+    x_range = torch.where(x_range == 0, 1.0, x_range)
     x_range = x_range + eps
     return x_min, x_range
 
@@ -182,7 +182,7 @@ def std_statistics(x, mask, dim=-1, eps=1e-6):
     x_stds = torch.sqrt(masked_mean(x=(x - x_means) ** 2, mask=mask, dim=dim))
 
     # Protect against division by zero
-    x_stds[x_stds == 0] = 1.0
+    x_stds = torch.where(x_stds == 0, 1.0, x_stds)
     x_stds = x_stds + eps
     return x_means, x_stds
 
@@ -236,7 +236,7 @@ def robust_statistics(x, mask, dim=-1, eps=1e-6):
     x_mad = x_mad * (x_mad > 0) + x_mad_aux * (x_mad == 0)
 
     # Protect against division by zero
-    x_mad[x_mad == 0] = 1.0
+    x_mad = torch.where(x_mad == 0, 1.0, x_mad)
     x_mad = x_mad + eps
     return x_median, x_mad
 
@@ -290,7 +290,7 @@ def invariant_statistics(x, mask, dim=-1, eps=1e-6):
     x_mad = x_mad * (x_mad > 0) + x_mad_aux * (x_mad == 0)
 
     # Protect against division by zero
-    x_mad[x_mad == 0] = 1.0
+    x_mad = torch.where(x_mad == 0, 1.0, x_mad)
     x_mad = x_mad + eps
     return x_median, x_mad
 

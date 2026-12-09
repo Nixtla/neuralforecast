@@ -72,7 +72,10 @@ def test_deferred_windows_keep_samples_and_gradients(
         valid = valid.nonzero().squeeze(-1)
     else:
         valid = torch.arange(len(reference))
-    deferred = model._create_windows(batch, step)
+    deferred = list(model._create_windows(batch, step))
+    if step == "train":
+        # Training returns a boolean mask over windows instead of indices.
+        deferred[3] = deferred[3].nonzero().squeeze(-1)
     assert reference_cols.equals(deferred[-1])
     torch.testing.assert_close(valid, deferred[3], rtol=0, atol=0)
     if not multivariate:
