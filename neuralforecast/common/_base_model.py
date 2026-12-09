@@ -888,8 +888,10 @@ class BaseModel(pl.LightningModule):
             callbacks = kwargs.get("callbacks") or []
             if isinstance(callbacks, pl.Callback):
                 callbacks = [callbacks]
-            # Preserve metric checks for early stopping and monitored checkpoints.
-            if not any(getattr(cb, "monitor", None) is not None for cb in callbacks):
+            # Validation is scheduled by steps, so checkpoints are only saved when it
+            # runs. Keep it for checkpointing and for callbacks that monitor a metric.
+            monitored = any(getattr(cb, "monitor", None) is not None for cb in callbacks)
+            if not monitored and not kwargs.get("enable_checkpointing"):
                 kwargs.setdefault("limit_val_batches", 0)
         return kwargs
 

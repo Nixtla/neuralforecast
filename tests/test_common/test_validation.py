@@ -16,8 +16,15 @@ from neuralforecast.tsdataset import TimeSeriesDataset
             {"callbacks": [EarlyStopping(monitor="ptl/val_loss", strict=False)]},
             [0, 1, 2],
         ),
+        ({"enable_checkpointing": True}, [0, 1, 2]),
     ],
-    ids=["default", "explicit-limit", "unmonitored-callback", "early-stopping"],
+    ids=[
+        "default",
+        "explicit-limit",
+        "unmonitored-callback",
+        "early-stopping",
+        "checkpointing",
+    ],
 )
 def test_validation_schedule(setup_airplane_data, monkeypatch, options, expected_steps):
     train_df, _ = setup_airplane_data
