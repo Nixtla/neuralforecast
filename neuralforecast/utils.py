@@ -743,41 +743,50 @@ def estimate_ar1_rho(y):
     Returns:
         rho: scalar tensor, clipped to (-0.99, 0.99).
     """
-    y = y[~torch.isnan(y)]
-    if len(y) < 3:
-        return torch.tensor(0.0, dtype=torch.float64)
-    y_diff = y[1:] - y[:-1]
-    x, z = y_diff[:-1], y_diff[1:]
-    x = x - x.mean()
-    z = z - z.mean()
-    denom = torch.sqrt((x * x).sum() * (z * z).sum())
-    if denom < 1e-15:
-        return torch.tensor(0.0, dtype=torch.float64)
-    rho = (x * z).sum() / denom
-    return rho.clamp(-0.99, 0.99)
+    return estimate_ar1_rho_batch([y])[0]
 
 
-def estimate_ar1_rho_batch(y_hist):
-    """Batched version of `estimate_ar1_rho` over many series.
+def estimate_ar1_rho_batch(y_hist, max_chunk_values=2**22):
+    """Estimate the AR(1) correlation coefficient of many series at once.
 
-    Gives the same result as calling `estimate_ar1_rho` on each series,
-    without a Python loop.
+    NaNs are dropped before differencing, so the values on both sides of a gap
+    are joined. Series with fewer than 3 observed values, or with constant
+    differences, get 0.
 
     Args:
         y_hist: list of 1-D tensors of any length (may contain NaN).
+        max_chunk_values: series are padded to a common length in chunks of at
+            most this many values (a longer series gets a chunk of its own),
+            which bounds the memory used.
 
     Returns:
-        rhos: (n_series,) tensor with the dtype of the inputs.
+        rhos: (n_series,) tensor with the dtype of the inputs, clipped to
+            (-0.99, 0.99).
     """
     if len(y_hist) == 0:
         return torch.zeros(0, dtype=torch.float64)
+    lengths = [len(y) for y in y_hist]
+    rhos = []
+    start = 0
+    while start < len(y_hist):
+        end, longest = start + 1, lengths[start]
+        while end < len(y_hist):
+            longest_next = max(longest, lengths[end])
+            if longest_next * (end - start + 1) > max_chunk_values:
+                break
+            end, longest = end + 1, longest_next
+        rhos.append(_estimate_ar1_rho_padded(y_hist[start:end]))
+        start = end
+    return torch.cat(rhos)
+
+
+def _estimate_ar1_rho_padded(y_hist):
     dtype = y_hist[0].dtype
     Y = torch.nn.utils.rnn.pad_sequence(
         list(y_hist), batch_first=True, padding_value=float("nan")
     )
-    # `estimate_ar1_rho` drops the NaNs and then differences the remaining
-    # values, so move the NaNs of each row to the end (a stable sort keeps the
-    # order of the observed values) instead of just masking them.
+    # Move the NaNs of each row to the end (a stable sort keeps the order of the
+    # observed values), so differencing joins the values around a gap.
     isnan = torch.isnan(Y)
     order = torch.sort(isnan.to(torch.int8), dim=1, stable=True).indices
     Y = Y.gather(1, order)
@@ -1019,10 +1028,8 @@ def extract_y_hist(dataset):
     Returns:
         list of 1-D tensors, one per series.
     """
-    indptr = dataset.indptr
-    temporal = dataset.temporal[int(indptr[0]) : int(indptr[-1]), dataset.y_idx]
-    sizes = (indptr[1:] - indptr[:-1]).tolist()
-    return list(torch.split(temporal, sizes))
+    sizes = np.diff(dataset.indptr).tolist()
+    return list(torch.split(dataset.temporal[:, dataset.y_idx], sizes))
 
 
 def sample_from_quantiles(
