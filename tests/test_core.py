@@ -1044,7 +1044,7 @@ def test_predict_insample_diff_lengths(setup_models_for_insample):
         f"Shape mismatch in predict_insample: {len(forecasts)=}, {expected_size=}"
     )
 
-# Test predict_insample batches series of the same length
+
 @pytest.mark.parametrize("step_size", [1, 3])
 def test_predict_insample_batches_series_by_length(step_size):
     # Lengths alternate, so batching by length has to put the rows back in order.
