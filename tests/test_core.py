@@ -3197,8 +3197,9 @@ def test_loss_valid_loss_quantiles_mismatch_raises(loss, valid_loss):
         NeuralForecast(models=[model], freq="M")
 
 
-@pytest.mark.parametrize("fail", [False, True])
-def test_predict_releases_dataset(setup_airplane_data, monkeypatch, fail):
+@pytest.mark.parametrize("method", ["predict", "decompose"])
+@pytest.mark.parametrize("fail", [False, True], ids=["success", "failure"])
+def test_predict_releases_dataset(setup_airplane_data, monkeypatch, fail, method):
     train_df, _ = setup_airplane_data
     model = NLinear(h=12, input_size=24, accelerator="cpu", logger=False)
 
@@ -3213,9 +3214,9 @@ def test_predict_releases_dataset(setup_airplane_data, monkeypatch, fail):
         dataset, *_ = TimeSeriesDataset.from_df(train_df)
         if fail:
             with pytest.raises(RuntimeError, match="prediction interrupted"):
-                model.predict(dataset)
+                getattr(model, method)(dataset)
         else:
-            predictions = model.predict(dataset)
+            predictions = getattr(model, method)(dataset)
             assert predictions.size > 0
             assert np.isfinite(predictions).all()
         return weakref.ref(dataset)
