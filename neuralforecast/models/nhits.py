@@ -12,6 +12,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from ..common._base_model import BaseModel
+from ..common._modules import _untie_activation_weights
 from ..losses.pytorch import MAE
 
 
@@ -50,22 +51,13 @@ class _IdentityBasis(nn.Module):
                 raise Exception(
                     "Cubic interpolation not available with multiple outputs."
                 )
-            batch_size = len(backcast)
-            knots = knots[:, None, :, :]
-            forecast = torch.zeros(
-                (len(knots), self.forecast_size), device=knots.device
+            # [B,1,K] -> [B,1,1,K]; size=(1,H) keeps the singleton height dim
+            forecast = F.interpolate(
+                knots[:, None, :, :],
+                size=(1, self.forecast_size),
+                mode="bicubic",
             )
-            n_batches = int(np.ceil(len(knots) / batch_size))
-            for i in range(n_batches):
-                forecast_i = F.interpolate(
-                    knots[i * batch_size : (i + 1) * batch_size],
-                    size=self.forecast_size,
-                    mode="bicubic",
-                )
-                forecast[i * batch_size : (i + 1) * batch_size] += forecast_i[
-                    :, 0, 0, :
-                ]  # [B,None,H,H] -> [B,H]
-            forecast = forecast[:, None, :]  # [B,H] -> [B,None,H]
+            forecast = forecast[:, :, 0, :]  # [B,1,1,H] -> [B,1,H]
 
         # [B,Q,H] -> [B,H,Q]
         forecast = forecast.permute(0, 2, 1)
@@ -117,8 +109,6 @@ class NHITSBlock(nn.Module):
         assert activation in ACTIVATIONS, f"{activation} is not in {ACTIVATIONS}"
         assert pooling_mode in POOLING, f"{pooling_mode} is not in {POOLING}"
 
-        activ = getattr(nn, activation)()
-
         self.pooling_layer = getattr(nn, pooling_mode)(
             kernel_size=n_pool_kernel_size, stride=n_pool_kernel_size, ceil_mode=True
         )
@@ -129,7 +119,7 @@ class NHITSBlock(nn.Module):
         ]
         for layer in mlp_units:
             hidden_layers.append(nn.Linear(in_features=layer[0], out_features=layer[1]))
-            hidden_layers.append(activ)
+            hidden_layers.append(getattr(nn, activation)())
 
             if self.dropout_prob > 0:
                 # raise NotImplementedError('dropout')
@@ -138,6 +128,9 @@ class NHITSBlock(nn.Module):
         output_layer = [nn.Linear(in_features=mlp_units[-1][1], out_features=n_theta)]
         layers = hidden_layers + output_layer
         self.layers = nn.Sequential(*layers)
+        self._register_load_state_dict_pre_hook(
+            _untie_activation_weights, with_module=True
+        )
         self.basis = basis
 
     def forward(
