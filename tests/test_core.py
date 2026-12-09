@@ -1897,6 +1897,9 @@ def test_fit_accepts_loader_args_in_dataloader_kwargs(explicit):
         input_size=24,
         max_steps=2,
         val_check_steps=1,
+        # AirPassengersPanel has 2 series: a larger batch with drop_last=True would
+        # drop the only training batch.
+        batch_size=1,
         drop_last_loader=not explicit,
         dataloader_kwargs=dict(loader_kwargs),
         enable_progress_bar=False,
