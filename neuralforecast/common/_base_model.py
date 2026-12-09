@@ -35,7 +35,7 @@ from neuralforecast._serialization import (
     registered_classes,
     save_tensors,
 )
-from neuralforecast.common.enums import ExplainerEnum
+from neuralforecast.common.enums import ADDITIVE_EXPLAINERS
 from neuralforecast.tsdataset import (
     BaseTimeSeriesDataset,
     TimeSeriesDataModule,
@@ -472,6 +472,8 @@ class BaseModel(pl.LightningModule):
             self.valid_loss = loss
         else:
             self.valid_loss = valid_loss
+        # Window statistics kept for distribution outputs by _keep_window_stats
+        self._distribution_output_scale = (None, None)
         self.train_trajectories: List = []
         self.valid_trajectories: List = []
 
@@ -880,6 +882,17 @@ class BaseModel(pl.LightningModule):
         ):
             self.loss.update_quantile(q=quantiles)
 
+    def _fit_trainer_kwargs(self, val_size):
+        kwargs = self.trainer_kwargs.copy()
+        if val_size == 0:
+            callbacks = kwargs.get("callbacks") or []
+            if isinstance(callbacks, pl.Callback):
+                callbacks = [callbacks]
+            # Preserve metric checks for early stopping and monitored checkpoints.
+            if not any(getattr(cb, "monitor", None) is not None for cb in callbacks):
+                kwargs.setdefault("limit_val_batches", 0)
+        return kwargs
+
     def _fit_distributed(
         self,
         distributed_config,
@@ -932,7 +945,7 @@ class BaseModel(pl.LightningModule):
         use_gpu = _is_gpu_accelerator(accelerator)
         # resolve "auto" once on the driver so the workers use the same accelerator
         # (otherwise Lightning resolves it again on each worker, e.g. to MPS)
-        trainer_kwargs = dict(self.trainer_kwargs)
+        trainer_kwargs = self._fit_trainer_kwargs(val_size)
         if accelerator == "auto":
             trainer_kwargs["accelerator"] = "gpu" if use_gpu else "cpu"
         distributor = TorchDistributor(
@@ -976,14 +989,15 @@ class BaseModel(pl.LightningModule):
         else:
             datamodule_constructor = _DistributedTimeSeriesDataModule
 
-        dataloader_kwargs = (
-            self.dataloader_kwargs if self.dataloader_kwargs is not None else {}
-        )
+        # Explicit dataloader_kwargs override drop_last_loader and shuffle_train.
+        dataloader_kwargs = dict(self.dataloader_kwargs or {})
+        drop_last = dataloader_kwargs.pop("drop_last", self.drop_last_loader)
+        shuffle_train = dataloader_kwargs.pop("shuffle", shuffle_train)
         datamodule = datamodule_constructor(
             dataset=dataset,
             batch_size=batch_size,
             valid_batch_size=valid_batch_size,
-            drop_last=self.drop_last_loader,
+            drop_last=drop_last,
             shuffle_train=shuffle_train,
             **dataloader_kwargs,
         )
@@ -1010,7 +1024,7 @@ class BaseModel(pl.LightningModule):
 
         if is_local:
             model = self
-            trainer = pl.Trainer(**model.trainer_kwargs)
+            trainer = pl.Trainer(**self._fit_trainer_kwargs(val_size))
             trainer.fit(model, datamodule=datamodule)
             model.metrics = trainer.callback_metrics
             model.__dict__.pop("_trainer", None)
@@ -1101,7 +1115,8 @@ class BaseModel(pl.LightningModule):
             avg_loss,
             batch_size=int(count),
         )
-        self.valid_trajectories.append((self.global_step, avg_loss))
+        if self._trainer is None or not self.trainer.sanity_checking:
+            self.valid_trajectories.append((self.global_step, avg_loss))
         self.validation_step_outputs.clear()  # free memory (compute `avg_loss` per epoch)
 
     def serialize(self) -> bytes:
@@ -1658,16 +1673,45 @@ class BaseModel(pl.LightningModule):
 
         return y_loc, y_scale
 
+    def _keep_window_stats(self, loc, scale):
+        """Keep a model's window statistics for distribution heads.
+
+        Called by models that normalize their own input windows. Distribution
+        heads emit parameters, not target values, so instead of applying the
+        inverse normalization to every output channel, the statistics are kept
+        for the loss's parameter-specific links (see `_distribution_args`).
+        Learned RevIN affine parameters still transform the inputs; they do not
+        transform logits, degrees of freedom or dispersion parameters.
+
+        Returns:
+            bool: Whether the model should apply its inverse normalization.
+        """
+        if self.loss.is_distribution_output:
+            self._distribution_output_scale = (loc, scale)
+            return False
+        return True
+
+    def _distribution_args(self, output, y_idx):
+        loc, scale = self._get_loc_scale(y_idx)
+        window_loc, window_scale = self._distribution_output_scale
+        if window_loc is not None:
+            # The window statistics are in the scaler's coordinates. Map them back
+            # with its inverse, z -> loc + scale * z, except for minmax1, whose
+            # inverse is x_min + x_range * (z + 1) / 2.
+            if self.scaler.scaler_type == "minmax1":
+                scale = scale / 2
+                loc = loc + scale
+            loc = loc + scale * window_loc
+            scale = scale * window_scale
+        return self.loss.scale_decouple(output=output, loc=loc, scale=scale)
+
     def _compute_valid_loss(
         self, insample_y, outsample_y, output, outsample_mask, y_idx
     ):
         output_from_scaled_distribution = False
         
         if self.loss.is_distribution_output:
-            y_loc, y_scale = self._get_loc_scale(y_idx)
-            distr_args = self.loss.scale_decouple(
-                output=output, loc=y_loc, scale=y_scale
-            )
+            distr_args = self._distribution_args(output, y_idx)
             if isinstance(
                 self.valid_loss, (losses.sCRPS, losses.MQLoss, losses.HuberMQLoss)
             ):
@@ -1777,9 +1821,7 @@ class BaseModel(pl.LightningModule):
         if self.loss.is_distribution_output:
             # Sample distribution
             y_loc, y_scale = self._get_loc_scale(y_idx)
-            distr_args = self.loss.scale_decouple(
-                output=output_batch, loc=y_loc, scale=y_scale
-            )
+            distr_args = self._distribution_args(output_batch, y_idx)
             # When validating, the output is the mean of the distribution which is an attribute
             distr = self.loss.get_distribution(distr_args=distr_args)
 
@@ -1887,9 +1929,7 @@ class BaseModel(pl.LightningModule):
         if self.loss.is_distribution_output:
             # Sample distribution
             y_loc, y_scale = self._get_loc_scale(y_idx)
-            distr_args = self.loss.scale_decouple(
-                output=output_batch, loc=y_loc, scale=y_scale
-            )
+            distr_args = self._distribution_args(output_batch, y_idx)
             # When predicting, we need to sample to get the quantiles. The mean is an attribute.
             _, _, quants = self.loss.sample(
                 distr_args=distr_args, num_samples=self.n_samples
@@ -1942,11 +1982,8 @@ class BaseModel(pl.LightningModule):
 
         # Inverse normalization and sampling
         if self.loss.is_distribution_output:
-            y_loc, y_scale = self._get_loc_scale(y_idx)
             # Always compute distribution args (needed for both explain and normal mode)
-            distr_args = self.loss.scale_decouple(
-                output=output_batch, loc=y_loc, scale=y_scale
-            )
+            distr_args = self._distribution_args(output_batch, y_idx)
             # Normal mode: full distribution processing with sampling
             _, sample_mean, quants = self.loss.sample(distr_args=distr_args)
             y_hat = torch.concat((sample_mean, quants), axis=-1)
@@ -2445,11 +2482,8 @@ class BaseModel(pl.LightningModule):
         output = self.loss.domain_map(output)
 
         if self.loss.is_distribution_output:
-            y_loc, y_scale = self._get_loc_scale(y_idx)
             outsample_y = original_outsample_y
-            distr_args = self.loss.scale_decouple(
-                output=output, loc=y_loc, scale=y_scale
-            )
+            distr_args = self._distribution_args(output, y_idx)
             loss = self.loss(y=outsample_y, distr_args=distr_args, mask=outsample_mask)
         else:
             loss = self.loss(
@@ -2806,10 +2840,28 @@ class BaseModel(pl.LightningModule):
 
         return fcsts
 
+    def _release_predict_data(self, trainer):
+        """Detach the prediction data from a trainer the model still references.
+
+        Lightning keeps the model linked to its last trainer, and the trainer keeps
+        the datamodule and the cached batches, so the prediction dataset would stay
+        in memory until the next call. Uses private attributes, checked against
+        pytorch-lightning 2.6.
+        """
+        # Replacing the list keeps the batches returned to the caller intact.
+        trainer.predict_loop._predictions = []
+        trainer._data_connector.attach_data(self)
+        trainer.datamodule = None
+
     def _predict_with_trainer(self, trainer, datamodule):
+        # Lightning doesn't restore train mode if predict raises, and doesn't force
+        # it at the start of the next fit.
+        was_training = self.training
         try:
             return trainer.predict(self, datamodule=datamodule)
         finally:
+            self.train(was_training)
+            self._release_predict_data(trainer)
             self.n_predicts = 1
             self.h = self.horizon_backup
             self.predict_horizon = self.horizon_backup
@@ -2974,6 +3026,7 @@ class BaseModel(pl.LightningModule):
 
         self.predict_step_size = step_size
         self.decompose_forecast = True
+        was_training = self.training
         try:
             datamodule = TimeSeriesDataModule(
                 dataset=dataset,
@@ -2981,12 +3034,16 @@ class BaseModel(pl.LightningModule):
                 **data_module_kwargs,
             )
             trainer = pl.Trainer(**self._inference_trainer_kwargs())
-            fcsts = trainer.predict(self, datamodule=datamodule)
+            try:
+                fcsts = trainer.predict(self, datamodule=datamodule)
+            finally:
+                self._release_predict_data(trainer)
             fcsts = torch.vstack(fcsts)
             return tensor_to_numpy(fcsts)
         finally:
             # Forecast mode again even when predict raises.
             self.decompose_forecast = False
+            self.train(was_training)
 
     def _predict_step_wrapper(
         self,
@@ -3388,9 +3445,7 @@ class BaseModel(pl.LightningModule):
 
         explainer_class = self.explainer_config["explainer"]
         explainer_name = explainer_class.__name__ if hasattr(explainer_class, '__name__') else str(explainer_class)
-        additive_explainers = ExplainerEnum.AdditiveExplainers
-
-        if explainer_name in additive_explainers:
+        if explainer_name in ADDITIVE_EXPLAINERS:
             baseline_stat_exog = stat_exog * 0 if stat_exog is not None else None
             if self.RECURRENT:
                 baseline_predictions = self._predict_step_recurrent_batch(

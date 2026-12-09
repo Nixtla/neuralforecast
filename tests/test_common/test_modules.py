@@ -6,6 +6,7 @@ import torch.nn.functional as F
 from neuralforecast.common._modules import (
     FullAttention,
     MLP,
+    PositionalEmbedding,
     RevIN,
     RevINMultivariate,
     TransDecoderLayer,
@@ -13,6 +14,8 @@ from neuralforecast.common._modules import (
     TriangularCausalMask,
 )
 from neuralforecast.models import autoformer, fedformer, timexer
+
+from ..test_models.test_helpers import assert_prelu_slopes_are_independent
 
 
 @pytest.mark.parametrize("num_layers", [2, 3])
@@ -215,6 +218,18 @@ def test_full_attention_does_not_drop_a_caller_mask_of_wrong_shape():
         attentive(q, keys, keys, attn_mask=mask)
 
 
+def test_mlp_prelu_slopes_are_independent():
+    mlp = MLP(
+        in_features=8,
+        out_features=1,
+        activation="PReLU",
+        hidden_size=16,
+        num_layers=4,
+        dropout=0.0,
+    )
+    assert_prelu_slopes_are_independent(mlp.layers)
+
+
 @pytest.mark.parametrize("revin_cls", [RevIN, RevINMultivariate])
 @pytest.mark.parametrize("weight", [-1e-5, 0.0, 1e-5])
 def test_revin_clamped_denorm_has_no_affine_weight_gradient(revin_cls, weight):
@@ -292,3 +307,13 @@ def test_trans_encoder_layer_matches_conv1x1_ffn(training):
     torch.manual_seed(1)
     out, _ = layer(inputs)
     torch.testing.assert_close(out, expected)
+
+
+def test_positional_embedding_ignores_legacy_saved_table():
+    embedding = PositionalEmbedding(hidden_size=8, max_len=16)
+    table = embedding.pe.clone()
+    assert "pe" not in embedding.state_dict()
+
+    embedding.load_state_dict({"pe": torch.zeros_like(table)}, strict=True)
+
+    torch.testing.assert_close(embedding.pe, table, rtol=0, atol=0)
