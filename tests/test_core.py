@@ -3255,32 +3255,54 @@ def test_predict_insample_uses_correct_static_per_series():
     assert not np.allclose(a, b), "series B was predicted with series A's static features"
 
 
-# NaNs in rows with available_mask = 0 are ignored by the NaN check and must not
-# reach the scalers or the loss
+def _masked_gap_panel(gap_rows=(50, 55)):
+    df = AirPassengersPanel[["unique_id", "ds", "y"]].copy()
+    df["available_mask"] = 1
+    gap = df.groupby("unique_id").cumcount().between(*gap_rows)
+    df.loc[gap, "y"] = np.nan
+    df.loc[gap, "available_mask"] = 0
+    return df
+
+
+def _fit_masked(df, scaler, freq="ME"):
+    model = NHITS(
+        h=12,
+        input_size=24,
+        max_steps=2,
+        accelerator="cpu",
+        enable_progress_bar=False,
+        logger=False,
+    )
+    nf = NeuralForecast(models=[model], freq=freq, local_scaler_type=scaler)
+    nf.fit(df)
+    return nf
+
+
+# NaNs in rows with available_mask = 0 pass the NaN check and must not reach
+# the scalers or the loss
 @pytest.mark.parametrize("scaler", [None, "standard"])
 @pytest.mark.parametrize("backend", ["pandas", "polars"])
 def test_masked_nans_are_filled(scaler, backend):
-    df = AirPassengersPanel[["unique_id", "ds", "y"]].copy()
-    df["available_mask"] = 1
-    gap = df.groupby("unique_id").cumcount().between(50, 55)
-    df.loc[gap, "y"] = np.nan
-    df.loc[gap, "available_mask"] = 0
+    df = _masked_gap_panel()
     if backend == "polars":
-        df = polars.from_pandas(df)
-    nf = NeuralForecast(
-        models=[
-            NHITS(
-                h=12,
-                input_size=24,
-                max_steps=2,
-                accelerator="cpu",
-                enable_progress_bar=False,
-                logger=False,
-            )
-        ],
-        freq="1mo" if backend == "polars" else "ME",
-        local_scaler_type=scaler,
-    )
-    nf.fit(df)
+        nf = _fit_masked(polars.from_pandas(df), scaler, freq="1mo")
+    else:
+        nf = _fit_masked(df, scaler)
     col = nf.dataset.temporal_cols.get_loc("y")
     assert not torch.isnan(nf.dataset.temporal[:, col]).any()
+
+
+def test_local_scaler_ignores_masked_rows():
+    df = _masked_gap_panel()
+    nf = _fit_masked(df, "standard")
+    observed = df[df["available_mask"] == 1].groupby("unique_id")["y"]
+    expected = np.column_stack([observed.mean(), observed.std(ddof=0)])
+    np.testing.assert_allclose(nf.scalers_["y"].stats_, expected, rtol=1e-5)
+
+
+def test_fully_masked_series_fits():
+    df = _masked_gap_panel()
+    first = df["unique_id"] == df["unique_id"].iloc[0]
+    df.loc[first, "available_mask"] = 0
+    nf = _fit_masked(df, "standard")
+    assert not torch.isnan(nf.dataset.temporal).any()

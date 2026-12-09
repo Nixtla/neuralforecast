@@ -666,11 +666,18 @@ class NeuralForecast:
     def _scalers_fit_transform(self, dataset: TimeSeriesDataset) -> None:
         self.scalers_, self.static_scalers_ = {}, {}
         if self.local_scaler_type is not None:
+            # Fit on the available rows only, so masked rows don't move the stats.
+            mask_idx = dataset.temporal_cols.get_loc("available_mask")
+            available = dataset.temporal[:, mask_idx].numpy().astype(bool)
+            n_available = np.append(0, np.cumsum(available))
+            available_indptr = n_available[dataset.indptr]
             for i, col in enumerate(dataset.temporal_cols):
                 if col in ("available_mask", "sample_weight") or col in self.categorical_vocab_:
                     continue
-                ga = GroupedArray(dataset.temporal[:, i].numpy(), dataset.indptr)
-                self.scalers_[col] = _type2scaler[self.local_scaler_type]().fit(ga)
+                values = dataset.temporal[:, i].numpy()
+                fit_ga = GroupedArray(values[available], available_indptr)
+                ga = GroupedArray(values, dataset.indptr)
+                self.scalers_[col] = _type2scaler[self.local_scaler_type]().fit(fit_ga)
                 dataset.temporal[:, i] = torch.from_numpy(self.scalers_[col].transform(ga))
         if self.local_static_scaler_type is not None and dataset.static is not None:
             for i, col in enumerate(dataset.static_cols):
@@ -716,7 +723,6 @@ class NeuralForecast:
         self.time_col = time_col
         self.target_col = target_col
         self._check_nan(df, static_df, id_col, time_col, target_col)
-        df = self._fill_masked_nan(df, id_col, time_col)
 
         if self._has_categorical():
             if not self.categorical_vocab_:
@@ -733,36 +739,9 @@ class NeuralForecast:
             target_col=target_col,
         )
         self._scalers_fit_transform(dataset)
+        # `_check_nan` only allows missing values in rows with available_mask == 0.
+        dataset.temporal.masked_fill_(dataset.temporal.isnan(), 0.0)
         return dataset, uids, last_dates, ds
-
-    @staticmethod
-    def _fill_masked_nan(df, id_col, time_col):
-        # `_check_nan` ignores rows with available_mask == 0, so NaNs may remain
-        # there. Fill them with 0 so they cannot reach the scalers or the loss.
-        if "available_mask" not in df.columns:
-            return df
-        skip = (id_col, time_col, "sample_weight")
-        if isinstance(df, pl_DataFrame):
-            import polars as pl
-
-            masked = pl.col("available_mask").cast(pl.Boolean).not_()
-            return df.with_columns(
-                [
-                    pl.when(masked)
-                    .then(pl.col(c).fill_nan(0.0).fill_null(0.0))
-                    .otherwise(pl.col(c))
-                    .alias(c)
-                    for c, dtype in df.schema.items()
-                    if dtype.is_float() and c not in skip
-                ]
-            )
-        masked = ~df["available_mask"].to_numpy().astype(bool)
-        df = ufp.copy_if_pandas(df, deep=False)
-        for c in df.columns:
-            if c in skip or not pd.api.types.is_float_dtype(df[c]):
-                continue
-            df[c] = df[c].mask(masked & df[c].isna().to_numpy(), 0.0)
-        return df
 
     @staticmethod
     def _has_missing(s) -> bool:
