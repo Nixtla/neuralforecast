@@ -288,7 +288,8 @@ def test_cross_validation_local_scaler_ignores_test_targets():
         nf = NeuralForecast(models=[model], freq="D", local_scaler_type="standard")
         cv = nf.cross_validation(data, n_windows=2, step_size=2, val_size=3)
         first = cv.groupby("unique_id", observed=True).head(3)
-        return nf.models[0].train_trajectories, nf.models[0].valid_trajectories, first.MLP
+        fitted = nf.models[0]
+        return fitted.train_trajectories, fitted.valid_trajectories, first.MLP
 
     before, after = run(df), run(shifted)
     for original, perturbed in zip(before, after):
@@ -310,12 +311,25 @@ def test_cross_validation_local_scaler_round_trip():
     cutoffs = cv.groupby("unique_id", observed=True).cutoff.min()
     for uid, start, end in zip(nf.uids, nf.dataset.indptr[:-1], nf.dataset.indptr[1:]):
         history = df.loc[(df.unique_id == uid) & (df.ds <= cutoffs[uid]), "y"]
-        np.testing.assert_allclose(
-            scaled[start:end], (expected[start:end] - history.mean()) / history.std(ddof=0),
-            atol=1e-5,
-        )
+        standardized = (expected[start:end] - history.mean()) / history.std(ddof=0)
+        np.testing.assert_allclose(scaled[start:end], standardized, atol=1e-5)
     restored = nf._scalers_target_inverse_transform(scaled[:, None], nf.dataset.indptr)
     np.testing.assert_allclose(restored[:, 0], expected, atol=1e-5)
+
+
+def test_fit_with_prediction_intervals_keeps_full_history_scaling():
+    # The conformal backtest scales on pre-cutoff history; the final fit must not.
+    df = generate_series(2, min_length=40, max_length=40, equal_ends=True)
+    model = MLP(
+        h=3, input_size=6, max_steps=1, accelerator="cpu",
+        enable_progress_bar=False, logger=False,
+    )
+    nf = NeuralForecast(models=[model], freq="D", local_scaler_type="standard")
+    nf.fit(df, prediction_intervals=PredictionIntervals(n_windows=2))
+    scaled = nf.dataset.temporal[:, nf.dataset.y_idx].numpy()
+    y = df.groupby("unique_id", observed=True).y
+    expected = np.concatenate([(g - g.mean()) / g.std(ddof=0) for _, g in y])
+    np.testing.assert_allclose(scaled, expected, atol=1e-5)
 
 
 # test cross_validation with refit

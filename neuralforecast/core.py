@@ -663,8 +663,14 @@ class NeuralForecast:
             )
         return df
 
-    def _fit_temporal_scalers(self, dataset, test_size=0, step_size=1, previous_scalers=None):
-        scalers = {}
+    def _fit_temporal_scalers(
+        self,
+        dataset: TimeSeriesDataset,
+        test_size: int = 0,
+        step_size: int = 1,
+        previous_scalers: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        scalers: Dict[str, Any] = {}
         if self.local_scaler_type is None:
             return scalers
 
@@ -681,8 +687,9 @@ class NeuralForecast:
                 fit_rows[start + size : end] = False
         fit_indptr = np.append(0, np.cumsum(fit_rows))[dataset.indptr]
 
+        skip = ("available_mask", "sample_weight", *self.categorical_vocab_)
         for i, col in enumerate(dataset.temporal_cols):
-            if col in ("available_mask", "sample_weight") or col in self.categorical_vocab_:
+            if col in skip:
                 continue
             values = dataset.temporal[:, i].numpy()
             ga = GroupedArray(values, dataset.indptr)
@@ -738,7 +745,9 @@ class NeuralForecast:
             data[:, i] = self.scalers_[self.target_col].inverse_transform(ga)
         return data
 
-    def _prepare_fit(self, df, static_df, id_col, time_col, target_col, test_size=0, step_size=1):
+    def _prepare_fit(
+        self, df, static_df, id_col, time_col, target_col, test_size=0, step_size=1
+    ):
         # TODO: uids, last_dates and ds should be properties of the dataset class. See github issue.
         self.id_col = id_col
         self.time_col = time_col
