@@ -735,11 +735,8 @@ class NeuralForecast:
 
     @staticmethod
     def _has_missing(s) -> bool:
-        # polars can't evaluate `is_nan` on non-numeric dtypes (String,
-        # Categorical, ...), so only look for nulls there.
-        if hasattr(s, "dtype") and hasattr(s, "is_null") and not s.dtype.is_float():
-            if not s.dtype.is_numeric():
-                return bool(s.is_null().any())
+        if isinstance(s, pl_Series) and not s.dtype.is_numeric():
+            return bool(s.is_null().any())
         return bool(ufp.is_nan_or_none(s).any())
 
     def _check_nan(self, df, static_df, id_col, time_col, target_col):
