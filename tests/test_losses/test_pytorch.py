@@ -16,7 +16,6 @@ from neuralforecast.losses.pytorch import (
     RMSE,
     SMAPE,
     DistributionLoss,
-    GMM,
     FreDF,
     HuberMQLoss,
     HuberIQLoss,
@@ -704,8 +703,6 @@ def test_DistributionLoss_training_step_skips_distribution_mean():
 
 @pytest.mark.parametrize("loss_name", ["Normal", "PMM", "GMM", "NBMM"])
 def test_sample_sets_distribution_mean(loss_name):
-    from neuralforecast.losses.pytorch import GMM
-
     torch.manual_seed(0)
     if loss_name == "Normal":
         loss = DistributionLoss("Normal", level=[80, 90])
