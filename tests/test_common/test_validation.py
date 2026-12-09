@@ -17,6 +17,7 @@ from neuralforecast.tsdataset import TimeSeriesDataset
             [0, 1, 2],
         ),
     ],
+    ids=["default", "explicit-limit", "unmonitored-callback", "early-stopping"],
 )
 def test_validation_schedule(setup_airplane_data, monkeypatch, options, expected_steps):
     train_df, _ = setup_airplane_data
