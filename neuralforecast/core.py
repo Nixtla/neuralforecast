@@ -666,11 +666,18 @@ class NeuralForecast:
     def _scalers_fit_transform(self, dataset: TimeSeriesDataset) -> None:
         self.scalers_, self.static_scalers_ = {}, {}
         if self.local_scaler_type is not None:
+            # Fit on the available rows only, so masked rows don't move the stats.
+            mask_idx = dataset.temporal_cols.get_loc("available_mask")
+            available = dataset.temporal[:, mask_idx].numpy().astype(bool)
+            n_available = np.append(0, np.cumsum(available))
+            available_indptr = n_available[dataset.indptr]
             for i, col in enumerate(dataset.temporal_cols):
                 if col in ("available_mask", "sample_weight") or col in self.categorical_vocab_:
                     continue
-                ga = GroupedArray(dataset.temporal[:, i].numpy(), dataset.indptr)
-                self.scalers_[col] = _type2scaler[self.local_scaler_type]().fit(ga)
+                values = dataset.temporal[:, i].numpy()
+                fit_ga = GroupedArray(values[available], available_indptr)
+                ga = GroupedArray(values, dataset.indptr)
+                self.scalers_[col] = _type2scaler[self.local_scaler_type]().fit(fit_ga)
                 dataset.temporal[:, i] = torch.from_numpy(self.scalers_[col].transform(ga))
         if self.local_static_scaler_type is not None and dataset.static is not None:
             for i, col in enumerate(dataset.static_cols):
@@ -732,6 +739,8 @@ class NeuralForecast:
             target_col=target_col,
         )
         self._scalers_fit_transform(dataset)
+        # `_check_nan` only allows missing values in rows with available_mask == 0.
+        dataset.temporal.masked_fill_(dataset.temporal.isnan(), 0.0)
         return dataset, uids, last_dates, ds
 
     @staticmethod
