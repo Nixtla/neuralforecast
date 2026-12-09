@@ -24,7 +24,10 @@ from neuralforecast._serialization import (
     save_tensors,
 )
 from neuralforecast.losses.pytorch import MAE, MQLoss, DistributionLoss
-from neuralforecast.models import TCN
+from neuralforecast import NeuralForecast
+from neuralforecast.common._modules import MLP
+from neuralforecast.models import LSTM, NHITS, TCN
+from neuralforecast.utils import AirPassengersDF, AirPassengersPanel
 
 polars = pytest.importorskip("polars", reason="polars parity is optional")
 
@@ -289,6 +292,36 @@ def test_updated_quantiles_are_saved_not_just_init_args():
     assert decoded.output_names == loss.output_names
 
 
+@pytest.mark.parametrize(
+    "loss_kwargs",
+    [{"level": [80]}, {"quantiles": [0.2, 0.8]}],
+    ids=["level", "quantiles"],
+)
+def test_predict_without_quantiles_keeps_trained_quantiles(tmp_path, loss_kwargs):
+    df = AirPassengersPanel[["unique_id", "ds", "y"]]
+    model = NHITS(
+        h=12,
+        input_size=24,
+        loss=DistributionLoss("Normal", **loss_kwargs),
+        max_steps=2,
+        accelerator="cpu",
+        enable_progress_bar=False,
+        logger=False,
+    )
+    nf = NeuralForecast(models=[model], freq="ME")
+    nf.fit(df)
+    before = nf.predict()
+    assert len(before.columns) > 3  # median plus the trained quantiles
+
+    nf.predict(quantiles=[0.1, 0.9])
+    pd.testing.assert_frame_equal(nf.predict(), before)
+
+    nf.predict(quantiles=[0.1, 0.9])
+    nf.save(str(tmp_path / "ckpt"), overwrite=True)
+    loaded = NeuralForecast.load(str(tmp_path / "ckpt"))
+    pd.testing.assert_frame_equal(loaded.predict(), before)
+
+
 def test_tensor_pointer_to_a_missing_payload_is_refused():
     with pytest.raises(SerializationError, match="missing from the payload"):
         decode_value({TAG: "tensor", "key": "__hparams__.gone", "kind": "torch"}, {})
@@ -340,6 +373,75 @@ def test_load_state_dict_exact_refuses_a_truncated_payload():
 
     with pytest.raises(SerializationError, match="does not match"):
         load_state_dict_exact(TCN(h=2, input_size=4, max_steps=1), tensors, metadata)
+
+
+def _share_prelus(model):
+    """Rebuild the pre-#1700 layout: one PReLU instance for all hidden layers.
+
+    The MLP decoder also kept it as `activation`, so its slope was saved there.
+    """
+    for module in list(model.modules()):
+        layers = getattr(module, "layers", None)
+        if not isinstance(layers, torch.nn.Sequential):
+            continue
+        slots = [i for i, m in enumerate(layers) if isinstance(m, torch.nn.PReLU)]
+        for i in slots[1:]:
+            layers[i] = layers[slots[0]]
+        if isinstance(module, MLP) and slots:
+            module.activation = layers[slots[0]]
+
+
+@pytest.mark.parametrize(
+    "model_cls, kwargs",
+    [
+        (NHITS, {"activation": "PReLU"}),
+        (LSTM, {"decoder_activation": "PReLU", "decoder_layers": 3}),
+    ],
+    ids=["NHITS", "LSTM"],
+)
+@pytest.mark.parametrize("legacy", [False, True], ids=["safetensors", "legacy"])
+def test_checkpoint_with_a_shared_prelu_keeps_its_forecasts(
+    model_cls, kwargs, legacy, tmp_path
+):
+    nf = NeuralForecast(
+        models=[
+            model_cls(
+                h=4,
+                input_size=8,
+                max_steps=1,
+                accelerator="cpu",
+                enable_progress_bar=False,
+                logger=False,
+                **kwargs,
+            )
+        ],
+        freq="ME",
+    )
+    nf.fit(AirPassengersDF)
+    saved = nf.models[0]
+    _share_prelus(saved)
+    with torch.no_grad():
+        for m in saved.modules():
+            if isinstance(m, torch.nn.PReLU):
+                m.weight.fill_(0.7)
+    expected = nf.predict()
+
+    if legacy:
+        path = tmp_path / "model.ckpt"
+        hparams = {k: v for k, v in dict(saved.hparams).items() if k != "callbacks"}
+        torch.save({"hyper_parameters": hparams, "state_dict": saved.state_dict()}, path)
+        loaded = model_cls.load(str(path), allow_pickle=True)
+    else:
+        path = tmp_path / "model.safetensors"
+        saved.save(str(path))
+        loaded = model_cls.load(str(path))
+    loaded.trainer_kwargs.update(accelerator="cpu", devices=1)
+
+    slopes = [m.weight for m in loaded.modules() if isinstance(m, torch.nn.PReLU)]
+    assert len({id(w) for w in slopes}) == len(slopes) > 1
+    assert len({w.data_ptr() for w in slopes}) == len(slopes)
+    nf.models[0] = loaded
+    pd.testing.assert_frame_equal(nf.predict(), expected)
 
 
 def test_complex_dtype_roundtrips():
@@ -400,10 +502,17 @@ def test_recovery_keeps_num_pieces_out_of_the_default():
     assert roundtrip(loss).outputsize_multiplier == loss.outputsize_multiplier
 
 
+def _mqloss_with_renamed_outputs():
+    # A rebuild from the recovered arguments can't reproduce these names.
+    loss = MQLoss(level=[80, 90])
+    loss.output_names = [f"{name}-renamed" for name in loss.output_names]
+    return loss
+
+
 def test_recovery_fails_loudly_when_it_would_change_the_loss(monkeypatch):
     from neuralforecast import _serialization
 
-    loss = MQLoss(level=[80, 90])
+    loss = _mqloss_with_renamed_outputs()
     del loss._nf_init_kwargs
     monkeypatch.setattr(_serialization, "_LOSS_DERIVED_STATE", ())
     monkeypatch.setattr(
@@ -545,7 +654,7 @@ def test_every_scaler_type_round_trips(scaler_type):
     "make_loss",
     [
         lambda: DistributionLoss(distribution="Normal"),
-        lambda: MQLoss(level=[80, 90]),
+        _mqloss_with_renamed_outputs,
     ],
     ids=["DistributionLoss", "MQLoss"],
 )
