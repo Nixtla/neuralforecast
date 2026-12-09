@@ -9,6 +9,7 @@ from neuralforecast.utils import (
     DayOfYear,
     PredictionIntervals,
     WeekOfYear,
+    _format_level,
     augment_calendar_df,
     level_to_quantiles,
     quantiles_to_level,
@@ -25,6 +26,23 @@ def test_level_to_quantiles():
 
     assert quantiles == quantiles_base
     assert level == level_base
+
+
+@pytest.mark.parametrize(
+    "level, expected",
+    [
+        (80, 80),
+        (95.0, 95),
+        (97.5, 97.5),
+        (np.float32(99.9), 99.9),
+        (100 - 200 * 0.1, 80),
+        (100 - 200 * 0.0005, 99.9),
+    ],
+)
+def test_format_level(level, expected):
+    formatted = _format_level(level)
+    assert formatted == expected
+    assert type(formatted) is type(expected)
 
 
 @pytest.mark.parametrize("step_size", [0, -1])
@@ -95,6 +113,19 @@ def test_augment_calendar_df_non_range_index(make_index):
     expected, _ = augment_calendar_df(df.reset_index(drop=True), freq="D")
     assert out.index.equals(df.index)
     np.testing.assert_allclose(out[cols].to_numpy(), expected[cols].to_numpy())
+
+
+def test_augment_calendar_df_rejects_existing_calendar_columns():
+    df = pd.DataFrame(
+        {
+            "unique_id": "a",
+            "ds": pd.date_range("2024-01-01", periods=10, freq="D"),
+            "y": range(10),
+            "weekday": 1.0,
+        }
+    )
+    with pytest.raises(ValueError, match=r"\['weekday'\]"):
+        augment_calendar_df(df, freq="D")
 
 
 @pytest.mark.skipif(

@@ -15,6 +15,7 @@ from numpy.polynomial.legendre import Legendre
 from scipy.interpolate import BSpline
 
 from ..common._base_model import BaseModel
+from ..common._modules import _untie_activation_weights
 from ..losses.pytorch import MAE
 
 
@@ -300,14 +301,13 @@ class NBEATSBlock(nn.Module):
         self.dropout_prob = dropout_prob
 
         assert activation in ACTIVATIONS, f"{activation} is not in {ACTIVATIONS}"
-        activ = getattr(nn, activation)()
 
         hidden_layers = [
             nn.Linear(in_features=input_size, out_features=mlp_units[0][0])
         ]
         for layer in mlp_units:
             hidden_layers.append(nn.Linear(in_features=layer[0], out_features=layer[1]))
-            hidden_layers.append(activ)
+            hidden_layers.append(getattr(nn, activation)())
 
             if self.dropout_prob > 0:
                 raise NotImplementedError("dropout")
@@ -315,6 +315,9 @@ class NBEATSBlock(nn.Module):
         output_layer = [nn.Linear(in_features=mlp_units[-1][1], out_features=n_theta)]
         layers = hidden_layers + output_layer
         self.layers = nn.Sequential(*layers)
+        self._register_load_state_dict_pre_hook(
+            _untie_activation_weights, with_module=True
+        )
         self.basis = basis
 
     def forward(self, insample_y: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:

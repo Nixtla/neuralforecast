@@ -12,7 +12,7 @@ import torch.nn.functional as F
 
 from ..common._base_model import BaseModel
 from ..common._modules import RevINMultivariate
-from ..losses.pytorch import MAE, DistributionLoss
+from ..losses.pytorch import MAE
 
 
 class TemporalMixing(nn.Module):
@@ -472,12 +472,13 @@ class TSMixerx(BaseModel):
         forecast = self.out(x)  #   [B, h, ff_dim] -> [B, h, N * n_outputs]
 
         # Reverse Instance Normalization on output
-        if self.revin:
-            # DistributionLoss keeps parameter-major blocks; other losses group by series.
-            if not isinstance(self.loss, DistributionLoss):
-                forecast = forecast.reshape(
-                    batch_size, self.h, self.n_series, self.loss.outputsize_multiplier
-                ).transpose(2, 3)
+        if self.revin and self._keep_window_stats(
+            self.norm.batch_mean, self.norm.batch_std
+        ):
+            # Group by series; distribution heads never reach this inverse.
+            forecast = forecast.reshape(
+                batch_size, self.h, self.n_series, self.loss.outputsize_multiplier
+            ).transpose(2, 3)
             forecast = forecast.reshape(
                 batch_size, self.h * self.loss.outputsize_multiplier, self.n_series
             )
