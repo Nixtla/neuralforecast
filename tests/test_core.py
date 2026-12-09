@@ -41,6 +41,7 @@ from neuralforecast.auto import (
     TSMixerx,
     VanillaTransformer,
 )
+import neuralforecast.common._base_model as _base_model
 from neuralforecast.common.enums import ExplainerEnum
 from neuralforecast.core import (
     LSTM,
@@ -1762,28 +1763,31 @@ def test_val_df_parameter_validation(setup_airplane_data):
         nf.fit(AirPassengersPanel_train, val_size=12, val_df=val_df)
 
 
-def test_val_df_equivalence_with_val_size(setup_airplane_data):
+@pytest.mark.parametrize("with_mask", [False, True], ids=["no_mask", "masked_val"])
+def test_val_df_equivalence_with_val_size(setup_airplane_data, with_mask):
     # Splitting off the last 12 rows per series as val_df and passing them
     # explicitly must produce the same valid_trajectories as using val_size=12
     # on the full training DataFrame (same combined dataset, same random seed).
     AirPassengersPanel_train, _ = setup_airplane_data
     val_size = 12
 
-    train_df = (
-        AirPassengersPanel_train.groupby("unique_id", observed=True)
-        .apply(lambda x: x.iloc[:-val_size])
-        .reset_index(drop=True)
-    )
-    val_df = (
-        AirPassengersPanel_train.groupby("unique_id", observed=True)
-        .tail(val_size)
-        .reset_index(drop=True)
-    )
+    df = AirPassengersPanel_train.copy()
+    # position from the end of each series, 0 being the last row
+    pos = df.groupby("unique_id", observed=True).cumcount(ascending=False)
+    is_val = pos < val_size
+    if with_mask:
+        # mask every other validation point: masked points must be ignored by
+        # the validation loss with both val_size and val_df, while the losses
+        # stay non-trivial (masking all of them would make them 0)
+        df["available_mask"] = np.where(is_val & (pos % 2 == 0), 0.0, 1.0)
+
+    train_df = df[~is_val].reset_index(drop=True)
+    val_df = df[is_val].reset_index(drop=True)
 
     model_kwargs = dict(h=12, input_size=24, max_steps=10, random_seed=42)
 
     nf_val_size = NeuralForecast(models=[NHITS(**model_kwargs)], freq="M")
-    nf_val_size.fit(AirPassengersPanel_train, val_size=val_size)
+    nf_val_size.fit(df, val_size=val_size)
 
     nf_val_df = NeuralForecast(models=[NHITS(**model_kwargs)], freq="M")
     nf_val_df.fit(train_df, val_df=val_df)
@@ -1845,7 +1849,14 @@ def test_val_df_predict_insample(backend, ragged):
 # drop_last_loader only drops training batches: with fewer series than
 # valid_batch_size, validation must still run
 @pytest.mark.parametrize("model_cls, kwargs", [(MLP, {}), (TSMixer, {"n_series": 3})])
-def test_drop_last_loader_keeps_validation(model_cls, kwargs):
+@pytest.mark.parametrize(
+    "loader_kwargs",
+    [
+        {"drop_last_loader": True},
+        {"dataloader_kwargs": {"drop_last": True}},
+    ],
+)
+def test_drop_last_loader_keeps_validation(model_cls, kwargs, loader_kwargs):
     df = AirPassengersPanel[["unique_id", "ds", "y"]]
     df = pd.concat(
         [df, df[df["unique_id"] == "Airline1"].assign(unique_id="Airline3")]
@@ -1857,12 +1868,47 @@ def test_drop_last_loader_keeps_validation(model_cls, kwargs):
         val_check_steps=2,
         batch_size=2,
         valid_batch_size=4,
-        drop_last_loader=True,
+        **loader_kwargs,
         **kwargs,
     )
     nf = NeuralForecast(models=[model], freq="ME")
     nf.fit(df, val_size=12)
     assert nf.models[0].valid_trajectories
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_fit_accepts_loader_args_in_dataloader_kwargs(explicit):
+    # Keys that are also named datamodule arguments must not be passed twice.
+    recorded = {}
+    real_datamodule = _base_model.TimeSeriesDataModule
+
+    class _RecordingDataModule(real_datamodule):
+        def __init__(self, *args, **kwargs):
+            recorded["drop_last"] = kwargs.get("drop_last")
+            recorded["shuffle_train"] = kwargs.get("shuffle_train")
+            super().__init__(*args, **kwargs)
+
+    df = AirPassengersPanel[["unique_id", "ds", "y"]]
+    loader_kwargs = {"drop_last": explicit, "shuffle": explicit, "pin_memory": False}
+    model = MLP(
+        h=12,
+        input_size=24,
+        max_steps=2,
+        val_check_steps=1,
+        drop_last_loader=not explicit,
+        dataloader_kwargs=dict(loader_kwargs),
+        enable_progress_bar=False,
+        logger=False,
+    )
+    nf = NeuralForecast(models=[model], freq="ME")
+    with patch.object(_base_model, "TimeSeriesDataModule", _RecordingDataModule):
+        nf.fit(df, val_size=12)
+
+    # `NeuralForecast` fits a copy, so assert on the fitted model, not on `model`.
+    assert nf.models[0].dataloader_kwargs == loader_kwargs
+    assert nf.models[0].valid_trajectories
+    # and pin the direction of the override on the loader the model actually built
+    assert recorded == {"drop_last": explicit, "shuffle_train": explicit}
 
 
 @pytest.mark.parametrize("model,expected_error", [
