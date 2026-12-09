@@ -43,6 +43,7 @@ from neuralforecast.auto import (
     TSMixerx,
     VanillaTransformer,
 )
+import neuralforecast.common._base_model as _base_model
 from neuralforecast.common.enums import ExplainerEnum
 from neuralforecast.core import (
     LSTM,
@@ -62,6 +63,7 @@ from neuralforecast.losses.pytorch import (
     NBMM,
     PMM,
     DistributionLoss,
+    IQLoss,
     MQLoss,
     sCRPS,
 )
@@ -1763,28 +1765,31 @@ def test_val_df_parameter_validation(setup_airplane_data):
         nf.fit(AirPassengersPanel_train, val_size=12, val_df=val_df)
 
 
-def test_val_df_equivalence_with_val_size(setup_airplane_data):
+@pytest.mark.parametrize("with_mask", [False, True], ids=["no_mask", "masked_val"])
+def test_val_df_equivalence_with_val_size(setup_airplane_data, with_mask):
     # Splitting off the last 12 rows per series as val_df and passing them
     # explicitly must produce the same valid_trajectories as using val_size=12
     # on the full training DataFrame (same combined dataset, same random seed).
     AirPassengersPanel_train, _ = setup_airplane_data
     val_size = 12
 
-    train_df = (
-        AirPassengersPanel_train.groupby("unique_id", observed=True)
-        .apply(lambda x: x.iloc[:-val_size])
-        .reset_index(drop=True)
-    )
-    val_df = (
-        AirPassengersPanel_train.groupby("unique_id", observed=True)
-        .tail(val_size)
-        .reset_index(drop=True)
-    )
+    df = AirPassengersPanel_train.copy()
+    # position from the end of each series, 0 being the last row
+    pos = df.groupby("unique_id", observed=True).cumcount(ascending=False)
+    is_val = pos < val_size
+    if with_mask:
+        # mask every other validation point: masked points must be ignored by
+        # the validation loss with both val_size and val_df, while the losses
+        # stay non-trivial (masking all of them would make them 0)
+        df["available_mask"] = np.where(is_val & (pos % 2 == 0), 0.0, 1.0)
+
+    train_df = df[~is_val].reset_index(drop=True)
+    val_df = df[is_val].reset_index(drop=True)
 
     model_kwargs = dict(h=12, input_size=24, max_steps=10, random_seed=42)
 
     nf_val_size = NeuralForecast(models=[NHITS(**model_kwargs)], freq="M")
-    nf_val_size.fit(AirPassengersPanel_train, val_size=val_size)
+    nf_val_size.fit(df, val_size=val_size)
 
     nf_val_df = NeuralForecast(models=[NHITS(**model_kwargs)], freq="M")
     nf_val_df.fit(train_df, val_df=val_df)
@@ -1846,7 +1851,14 @@ def test_val_df_predict_insample(backend, ragged):
 # drop_last_loader only drops training batches: with fewer series than
 # valid_batch_size, validation must still run
 @pytest.mark.parametrize("model_cls, kwargs", [(MLP, {}), (TSMixer, {"n_series": 3})])
-def test_drop_last_loader_keeps_validation(model_cls, kwargs):
+@pytest.mark.parametrize(
+    "loader_kwargs",
+    [
+        {"drop_last_loader": True},
+        {"dataloader_kwargs": {"drop_last": True}},
+    ],
+)
+def test_drop_last_loader_keeps_validation(model_cls, kwargs, loader_kwargs):
     df = AirPassengersPanel[["unique_id", "ds", "y"]]
     df = pd.concat(
         [df, df[df["unique_id"] == "Airline1"].assign(unique_id="Airline3")]
@@ -1858,12 +1870,47 @@ def test_drop_last_loader_keeps_validation(model_cls, kwargs):
         val_check_steps=2,
         batch_size=2,
         valid_batch_size=4,
-        drop_last_loader=True,
+        **loader_kwargs,
         **kwargs,
     )
     nf = NeuralForecast(models=[model], freq="ME")
     nf.fit(df, val_size=12)
     assert nf.models[0].valid_trajectories
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_fit_accepts_loader_args_in_dataloader_kwargs(explicit):
+    # Keys that are also named datamodule arguments must not be passed twice.
+    recorded = {}
+    real_datamodule = _base_model.TimeSeriesDataModule
+
+    class _RecordingDataModule(real_datamodule):
+        def __init__(self, *args, **kwargs):
+            recorded["drop_last"] = kwargs.get("drop_last")
+            recorded["shuffle_train"] = kwargs.get("shuffle_train")
+            super().__init__(*args, **kwargs)
+
+    df = AirPassengersPanel[["unique_id", "ds", "y"]]
+    loader_kwargs = {"drop_last": explicit, "shuffle": explicit, "pin_memory": False}
+    model = MLP(
+        h=12,
+        input_size=24,
+        max_steps=2,
+        val_check_steps=1,
+        drop_last_loader=not explicit,
+        dataloader_kwargs=dict(loader_kwargs),
+        enable_progress_bar=False,
+        logger=False,
+    )
+    nf = NeuralForecast(models=[model], freq="ME")
+    with patch.object(_base_model, "TimeSeriesDataModule", _RecordingDataModule):
+        nf.fit(df, val_size=12)
+
+    # `NeuralForecast` fits a copy, so assert on the fitted model, not on `model`.
+    assert nf.models[0].dataloader_kwargs == loader_kwargs
+    assert nf.models[0].valid_trajectories
+    # and pin the direction of the override on the loader the model actually built
+    assert recorded == {"drop_last": explicit, "shuffle_train": explicit}
 
 
 @pytest.mark.parametrize("model,expected_error", [
@@ -1945,7 +1992,7 @@ def test_neural_forecast_pandas_polars_compatibility(setup_airplane_data, setup_
 
     AirPassengersStatic = pd.DataFrame(
         {
-            "unique_id": ["H196", "H256"],
+            "unique_id": ["Airline1", "Airline2"],
             "airline1": [0, 1],
             "airline2": [1, 0],
         }
@@ -1983,6 +2030,29 @@ def test_neural_forecast_pandas_polars_compatibility(setup_airplane_data, setup_
     assert_equal_dfs(preds, preds_pl)
     assert_equal_dfs(insample_preds, insample_preds_pl)
     assert_equal_dfs(cv_res, cv_res_pl)
+
+
+def test_predict_with_full_static_df_on_a_subset_of_series():
+    # Extra series in static_df must not shift the static rows of the others.
+    model = MLP(
+        h=12,
+        input_size=24,
+        stat_exog_list=["airline1"],
+        max_steps=2,
+        enable_progress_bar=False,
+        logger=False,
+    )
+    nf = NeuralForecast(models=[model], freq="ME")
+    nf.fit(df=AirPassengersPanel, static_df=AirPassengersStatic)
+    subset = AirPassengersPanel[AirPassengersPanel["unique_id"] == "Airline2"]
+
+    with_all_rows = nf.predict(df=subset, static_df=AirPassengersStatic)
+    with_own_row = nf.predict(
+        df=subset,
+        static_df=AirPassengersStatic[AirPassengersStatic["unique_id"] == "Airline2"],
+    )
+
+    pd.testing.assert_frame_equal(with_all_rows, with_own_row)
 
 
 def test_predict_insample_step_size_polars(setup_airplane_data_polars):
@@ -2501,6 +2571,124 @@ def test_neuralforecast_quantile_level_prediction(setup_airplane_data, model):
     # Should have level columns for conformal predictions
     level_cols = [col for col in preds_level.columns if "-lo-" in col or "-hi-" in col]
     assert len(level_cols) > 0
+
+
+LEVEL_LOSSES = {
+    "normal": lambda: DistributionLoss("Normal"),
+    "gmm": lambda: GMM(n_components=2),
+    "iqloss": lambda: IQLoss(),
+}
+
+
+@pytest.mark.parametrize("loss", list(LEVEL_LOSSES), ids=list(LEVEL_LOSSES))
+@pytest.mark.parametrize(
+    "level,expected",
+    [
+        ([80, 90], ["lo-90", "lo-80", "hi-80", "hi-90"]),
+        ([95.0], ["lo-95", "hi-95"]),
+        ([80, 80.0], ["lo-80", "hi-80"]),
+        ([97.5], ["lo-97.5", "hi-97.5"]),
+        ([80.5, 80.2], ["lo-80.5", "lo-80.2", "hi-80.2", "hi-80.5"]),
+        ([99.9], ["lo-99.9", "hi-99.9"]),
+        ([np.float32(95)], ["lo-95", "hi-95"]),
+        ([np.float32(99.9)], ["lo-99.9", "hi-99.9"]),
+    ],
+)
+def test_predict_level_column_names(setup_airplane_data, loss, level, expected):
+    """Column names keep the requested level, including non-integer levels."""
+    AirPassengersPanel_train, _ = setup_airplane_data
+    model = NHITS(h=12, input_size=24, max_steps=1, loss=LEVEL_LOSSES[loss]())
+    nf = NeuralForecast(models=[model], freq="ME")
+    nf.fit(AirPassengersPanel_train[["unique_id", "ds", "y"]])
+
+    preds = nf.predict(level=level)
+
+    interval_cols = [c for c in preds.columns if "-lo-" in c or "-hi-" in c]
+    assert interval_cols == [f"NHITS-{name}" for name in expected]
+
+
+def test_insample_and_cross_validation_keep_non_integer_levels(setup_airplane_data):
+    AirPassengersPanel_train, _ = setup_airplane_data
+    df = AirPassengersPanel_train[["unique_id", "ds", "y"]]
+    model = NHITS(h=12, input_size=24, max_steps=1, loss=DistributionLoss("Normal"))
+    nf = NeuralForecast(models=[model], freq="ME")
+    expected = ["NHITS-lo-80.5", "NHITS-hi-80.5"]
+
+    cv = nf.cross_validation(df=df, n_windows=1, refit=True, level=[80.5])
+    insample = nf.predict_insample(level=[80.5])
+
+    assert [c for c in cv.columns if "-lo-" in c or "-hi-" in c] == expected
+    assert [c for c in insample.columns if "-lo-" in c or "-hi-" in c] == expected
+
+
+@pytest.mark.parametrize("level", [[95.0], [80.5]])
+def test_level_column_names_match_across_paths(setup_airplane_data, level):
+    """A level gets the same column name from predict, the loss and conformal."""
+    AirPassengersPanel_train, _ = setup_airplane_data
+    df = AirPassengersPanel_train[["unique_id", "ds", "y"]]
+    kwargs = dict(h=12, input_size=24, max_steps=1)
+
+    def interval_cols(preds):
+        return [c.split("-", 1)[1] for c in preds.columns if "-lo-" in c or "-hi-" in c]
+
+    nf = NeuralForecast(
+        models=[NHITS(loss=DistributionLoss("Normal"), **kwargs)], freq="ME"
+    )
+    nf.fit(df)
+    from_predict = interval_cols(nf.predict(level=level))
+
+    nf = NeuralForecast(
+        models=[NHITS(loss=DistributionLoss("Normal", level=level), **kwargs)],
+        freq="ME",
+    )
+    nf.fit(df)
+    from_loss = interval_cols(nf.predict())
+
+    nf = NeuralForecast(models=[NHITS(**kwargs)], freq="ME")
+    nf.fit(df, prediction_intervals=PredictionIntervals(n_windows=2))
+    from_conformal = interval_cols(nf.predict(level=level))
+
+    assert from_predict == from_loss == from_conformal
+
+
+@pytest.fixture(scope="module")
+def explain_validation_nf():
+    # explain() skips distribution losses, so validation is all that runs
+    return NeuralForecast(
+        models=[MLP(h=2, input_size=4, loss=DistributionLoss("Normal"))],
+        freq="D",
+    )
+
+
+@pytest.mark.parametrize("explainer", [e.value for e in ExplainerEnum])
+def test_explain_accepts_supported_explainers(explainer, explain_validation_nf):
+    with pytest.raises(ValueError, match="No models support explanations"):
+        explain_validation_nf.explain(explainer=explainer)
+
+
+@pytest.mark.parametrize("explainer", ["Saliency", "Lime"])
+def test_explain_rejects_unsupported_explainers(explainer, explain_validation_nf):
+    with pytest.raises(ValueError) as exc_info:
+        explain_validation_nf.explain(explainer=explainer)
+
+    assert str(exc_info.value) == (
+        f"Explainer {explainer} is not supported. Supported explainers are: "
+        "IntegratedGradients, ShapleyValueSampling, InputXGradient."
+    )
+
+
+def test_explain_recurrent_model_error_names_the_explainer():
+    nf = NeuralForecast(
+        models=[RNN(h=2, input_size=4, recurrent=True)],
+        freq="D",
+    )
+
+    with pytest.raises(ValueError) as exc_info:
+        nf.explain(explainer="IntegratedGradients")
+
+    assert "IntegratedGradients is not compatible" in str(exc_info.value)
+    assert "ExplainerEnum" not in str(exc_info.value)
+
 
 @pytest.mark.parametrize("explainer", [ExplainerEnum.IntegratedGradients, ExplainerEnum.InputXGradient])
 @pytest.mark.parametrize("use_polars", [True, False])
@@ -3096,3 +3284,56 @@ def test_predict_insample_uses_correct_static_per_series():
     b = ins[ins["unique_id"] == "B"]["NHITS"].to_numpy()
     # Same history, different static -> predictions must differ once static is aligned.
     assert not np.allclose(a, b), "series B was predicted with series A's static features"
+
+
+def _masked_gap_panel(gap_rows=(50, 55)):
+    df = AirPassengersPanel[["unique_id", "ds", "y"]].copy()
+    df["available_mask"] = 1
+    gap = df.groupby("unique_id").cumcount().between(*gap_rows)
+    df.loc[gap, "y"] = np.nan
+    df.loc[gap, "available_mask"] = 0
+    return df
+
+
+def _fit_masked(df, scaler, freq="ME"):
+    model = NHITS(
+        h=12,
+        input_size=24,
+        max_steps=2,
+        accelerator="cpu",
+        enable_progress_bar=False,
+        logger=False,
+    )
+    nf = NeuralForecast(models=[model], freq=freq, local_scaler_type=scaler)
+    nf.fit(df)
+    return nf
+
+
+# NaNs in rows with available_mask = 0 pass the NaN check and must not reach
+# the scalers or the loss
+@pytest.mark.parametrize("scaler", [None, "standard"])
+@pytest.mark.parametrize("backend", ["pandas", "polars"])
+def test_masked_nans_are_filled(scaler, backend):
+    df = _masked_gap_panel()
+    if backend == "polars":
+        nf = _fit_masked(polars.from_pandas(df), scaler, freq="1mo")
+    else:
+        nf = _fit_masked(df, scaler)
+    col = nf.dataset.temporal_cols.get_loc("y")
+    assert not torch.isnan(nf.dataset.temporal[:, col]).any()
+
+
+def test_local_scaler_ignores_masked_rows():
+    df = _masked_gap_panel()
+    nf = _fit_masked(df, "standard")
+    observed = df[df["available_mask"] == 1].groupby("unique_id")["y"]
+    expected = np.column_stack([observed.mean(), observed.std(ddof=0)])
+    np.testing.assert_allclose(nf.scalers_["y"].stats_, expected, rtol=1e-5)
+
+
+def test_fully_masked_series_fits():
+    df = _masked_gap_panel()
+    first = df["unique_id"] == df["unique_id"].iloc[0]
+    df.loc[first, "available_mask"] = 0
+    nf = _fit_masked(df, "standard")
+    assert not torch.isnan(nf.dataset.temporal).any()

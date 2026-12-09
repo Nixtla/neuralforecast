@@ -426,9 +426,11 @@ def augment_calendar_df(df, freq="H"):
 
     Returns:
         Tuple[pd.DataFrame, List[str]]: Tuple of (augmented DataFrame, list of feature column names).
-    """
-    df = df.copy()
 
+    Raises:
+        ValueError: If `df` already has a column named like one of the calendar
+            features for `freq`.
+    """
     freq_map = {
         "Q": ["month"],
         "M": ["month"],
@@ -448,6 +450,14 @@ def augment_calendar_df(df, freq="H"):
         ],
     }
 
+    clashing = [col for col in freq_map[freq] if col in df.columns]
+    if clashing:
+        raise ValueError(
+            f"df already has columns named {clashing}, which augment_calendar_df "
+            "adds as calendar features. Rename or drop them first."
+        )
+
+    df = df.copy()
     ds_col = pd.to_datetime(df.ds.values)
     ds_data = np.vstack(
         [feat(ds_col) for feat in time_features_from_frequency_str(freq)]
@@ -564,8 +574,8 @@ def add_conformal_distribution_intervals(
     )
     scores_quantiles = scores_quantiles.reshape(len(cuts), -1).T
     if quantiles is None and level is not None:
-        lo_cols = [f"{model}-lo-{lv}" for lv in reversed(level)]
-        hi_cols = [f"{model}-hi-{lv}" for lv in level]
+        lo_cols = [f"{model}-lo-{_format_level(lv)}" for lv in reversed(level)]
+        hi_cols = [f"{model}-hi-{_format_level(lv)}" for lv in level]
         out_cols = lo_cols + hi_cols
     elif quantiles is not None:
         out_cols = [f"{model}-ql{q}" for q in quantiles]
@@ -626,8 +636,8 @@ def add_conformal_error_intervals(
     scores_quantiles = scores_quantiles.reshape(len(cuts), -1)
 
     if quantiles is None and level is not None:
-        lo_cols = [f"{model}-lo-{lv}" for lv in reversed(level)]
-        hi_cols = [f"{model}-hi-{lv}" for lv in level]
+        lo_cols = [f"{model}-lo-{_format_level(lv)}" for lv in reversed(level)]
+        hi_cols = [f"{model}-hi-{_format_level(lv)}" for lv in level]
         out_cols = lo_cols + hi_cols
     else:
         out_cols = [f"{model}-ql{q}" for q in cuts]
@@ -669,6 +679,17 @@ def get_prediction_interval_method(method: str):
             f'please choose one of {", ".join(available_methods.keys())}'
         )
     return available_methods[method]
+
+
+def _format_level(level: Union[int, float]) -> Union[int, float]:
+    """Format a confidence level for prediction column names.
+
+    Whole levels are written as integers (``95.0`` -> ``95``) and others keep
+    their decimals. The rounding removes the noise of a float32 level or of a
+    quantile-to-level conversion (about 1e-5).
+    """
+    level = round(float(level), 4)
+    return int(level) if level.is_integer() else level
 
 
 def level_to_quantiles(level: List[Union[int, float]]) -> List[float]:

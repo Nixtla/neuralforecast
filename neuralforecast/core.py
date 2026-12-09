@@ -35,7 +35,7 @@ from neuralforecast._serialization import (
     load_tensors,
     save_tensors,
 )
-from neuralforecast.common.enums import ExplainerEnum
+from neuralforecast.common.enums import ALL_EXPLAINERS, ExplainerEnum
 from neuralforecast.models import (
     GRU,
     KAN,
@@ -83,6 +83,7 @@ from neuralforecast.utils import (
     DEFAULT_QUANTILE_GRID,
     PredictionIntervals,
     VALID_SIMULATION_METHODS,
+    _format_level,
     get_prediction_interval_method,
     level_to_quantiles,
     quantiles_to_level,
@@ -665,11 +666,18 @@ class NeuralForecast:
     def _scalers_fit_transform(self, dataset: TimeSeriesDataset) -> None:
         self.scalers_, self.static_scalers_ = {}, {}
         if self.local_scaler_type is not None:
+            # Fit on the available rows only, so masked rows don't move the stats.
+            mask_idx = dataset.temporal_cols.get_loc("available_mask")
+            available = dataset.temporal[:, mask_idx].numpy().astype(bool)
+            n_available = np.append(0, np.cumsum(available))
+            available_indptr = n_available[dataset.indptr]
             for i, col in enumerate(dataset.temporal_cols):
                 if col in ("available_mask", "sample_weight") or col in self.categorical_vocab_:
                     continue
-                ga = GroupedArray(dataset.temporal[:, i].numpy(), dataset.indptr)
-                self.scalers_[col] = _type2scaler[self.local_scaler_type]().fit(ga)
+                values = dataset.temporal[:, i].numpy()
+                fit_ga = GroupedArray(values[available], available_indptr)
+                ga = GroupedArray(values, dataset.indptr)
+                self.scalers_[col] = _type2scaler[self.local_scaler_type]().fit(fit_ga)
                 dataset.temporal[:, i] = torch.from_numpy(self.scalers_[col].transform(ga))
         if self.local_static_scaler_type is not None and dataset.static is not None:
             for i, col in enumerate(dataset.static_cols):
@@ -731,7 +739,15 @@ class NeuralForecast:
             target_col=target_col,
         )
         self._scalers_fit_transform(dataset)
+        # `_check_nan` only allows missing values in rows with available_mask == 0.
+        dataset.temporal.masked_fill_(dataset.temporal.isnan(), 0.0)
         return dataset, uids, last_dates, ds
+
+    @staticmethod
+    def _has_missing(s) -> bool:
+        if isinstance(s, pl_Series) and not s.dtype.is_numeric():
+            return bool(s.is_null().any())
+        return bool(ufp.is_nan_or_none(s).any())
 
     def _check_nan(self, df, static_df, id_col, time_col, target_col):
         cols_with_nans = []
@@ -756,12 +772,12 @@ class NeuralForecast:
         for col in temporal_cols:
             if col == "sample_weight":
                 continue
-            if ufp.is_nan_or_none(df_to_check[col]).any():
+            if self._has_missing(df_to_check[col]):
                 cols_with_nans.append(col)
 
         if static_df is not None:
             for col in [x for x in static_df.columns if x != id_col]:
-                if ufp.is_nan_or_none(static_df[col]).any():
+                if self._has_missing(static_df[col]):
                     cols_with_nans.append(col)
 
         if cols_with_nans:
@@ -2074,8 +2090,8 @@ class NeuralForecast:
             )
         if not hasattr(captum.attr, explainer):
             raise ValueError(f"Explainer {explainer} is not available in captum.")
-        if explainer not in ExplainerEnum.AllExplainers:
-            all_explainers = ", ".join(ExplainerEnum.AllExplainers)
+        if explainer not in ALL_EXPLAINERS:
+            all_explainers = ", ".join(ALL_EXPLAINERS)
             raise ValueError(
                 f"Explainer {explainer} is not supported. Supported explainers are: {all_explainers}."
             )
@@ -2149,7 +2165,7 @@ class NeuralForecast:
             error_msg = "No models support explanations with the current configuration. "
             if any(model.RECURRENT for model in self.models) and explainer == ExplainerEnum.IntegratedGradients:
                 error_msg += (
-                    f"{ExplainerEnum.IntegratedGradients} is not compatible with recurrent models. "
+                    f"{ExplainerEnum.IntegratedGradients.value} is not compatible with recurrent models. "
                     "Either set recurrent=False or use a different explainer. "
                 )
             error_msg += (
@@ -3283,14 +3299,9 @@ class NeuralForecast:
     @staticmethod
     def _get_column_name(model_name, quantile, has_level) -> str:
         if not has_level:
-            col_name = f"{model_name}_ql{quantile}"
-        elif quantile < 0.5:
-            level_lo = int(round(100 - 200 * quantile))
-            col_name = f"{model_name}-lo-{level_lo}"
-        elif quantile > 0.5:
-            level_hi = int(round(100 - 200 * (1 - quantile)))
-            col_name = f"{model_name}-hi-{level_hi}"
-        else:
-            col_name = f"{model_name}-median"
-
-        return col_name
+            return f"{model_name}_ql{quantile}"
+        if quantile == 0.5:
+            return f"{model_name}-median"
+        level = _format_level(100 - 200 * min(quantile, 1 - quantile))
+        side = "lo" if quantile < 0.5 else "hi"
+        return f"{model_name}-{side}-{level}"
