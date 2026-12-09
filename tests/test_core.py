@@ -1,3 +1,4 @@
+import functools
 import gc
 import os
 import platform
@@ -2751,6 +2752,85 @@ def test_level_column_names_match_across_paths(setup_airplane_data, level):
     from_conformal = interval_cols(nf.predict(level=level))
 
     assert from_predict == from_loss == from_conformal
+
+
+def test_explainability_forwards_explainer_kwargs(monkeypatch):
+    captum_attr = pytest.importorskip("captum.attr")
+    df = (
+        AirPassengersPanel.groupby("unique_id")
+        .head(16)[["unique_id", "ds", "y"]]
+        .reset_index(drop=True)
+    )
+    nf = NeuralForecast(
+        models=[
+            NHITS(
+                h=2,
+                input_size=4,
+                max_steps=1,
+                accelerator="cpu",
+                enable_progress_bar=False,
+            )
+        ],
+        freq="ME",
+    )
+    nf.fit(df=df)
+
+    original_attribute = captum_attr.IntegratedGradients.attribute
+    received_kwargs = []
+
+    @functools.wraps(original_attribute)
+    def recording_attribute(self, inputs, **kwargs):
+        received_kwargs.append(kwargs.copy())
+        return original_attribute(self, inputs, **kwargs)
+
+    monkeypatch.setattr(
+        captum_attr.IntegratedGradients, "attribute", recording_attribute
+    )
+    explainer_kwargs = {"n_steps": 2, "method": "riemann_middle"}
+
+    _, explanations = nf.explain(
+        horizons=[0],
+        explainer=ExplainerEnum.IntegratedGradients,
+        explainer_kwargs=explainer_kwargs,
+        verbose=False,
+    )
+
+    assert received_kwargs
+    assert all(kwargs == explainer_kwargs for kwargs in received_kwargs)
+    assert explanations["NHITS"]["insample"].shape[:4] == (2, 1, 1, 1)
+
+
+@pytest.mark.parametrize(
+    "explainer_kwargs,expected_exception,match",
+    [
+        (
+            {"unknown_option": 1},
+            ValueError,
+            "for IntegratedGradients:.*unknown_option.*Accepted keys.*n_steps",
+        ),
+        ({"baselines": 0}, ValueError, "reserved because NeuralForecast"),
+        ({"feature_mask": 0}, ValueError, "reserved because NeuralForecast"),
+        ([("n_steps", 2)], TypeError, "must be a dict"),
+    ],
+)
+def test_explainability_validates_explainer_kwargs(
+    explainer_kwargs, expected_exception, match
+):
+    nf = NeuralForecast(
+        models=[
+            NHITS(
+                h=2,
+                input_size=4,
+                max_steps=1,
+                accelerator="cpu",
+                enable_progress_bar=False,
+            )
+        ],
+        freq="ME",
+    )
+
+    with pytest.raises(expected_exception, match=match):
+        nf.explain(explainer_kwargs=explainer_kwargs, verbose=False)
 
 
 @pytest.fixture(scope="module")

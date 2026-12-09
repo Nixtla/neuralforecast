@@ -3132,6 +3132,7 @@ class BaseModel(pl.LightningModule):
         y_hat_shape,
         recursive_step=0,
     ):
+        explainer_kwargs = self.explainer_config.get("explainer_kwargs") or {}
         add_dim = False
         if len(y_hat_shape) == 3:
             y_hat_shape = y_hat_shape + (1,)
@@ -3398,7 +3399,9 @@ class BaseModel(pl.LightningModule):
                             output_index=output_idx,
                         )
                     attributor = self.explainer_config["explainer"](forward_fn)
-                    attributions = attributor.attribute(input_batch)
+                    attributions = attributor.attribute(
+                        input_batch, **explainer_kwargs
+                    )
 
                     if self.MULTIVARIATE:
                         insample_explanations[:, i, j, k, :, :, 0] = attributions[0]
