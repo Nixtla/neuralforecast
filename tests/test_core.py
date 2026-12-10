@@ -334,6 +334,40 @@ def test_fit_with_prediction_intervals_keeps_full_history_scaling():
     np.testing.assert_allclose(scaled, expected, atol=1e-5)
 
 
+def test_prediction_intervals_reuse_fit_dataset(setup_airplane_data, monkeypatch):
+    df, _ = setup_airplane_data
+    kwargs = dict(
+        h=12, input_size=24, max_steps=2, futr_exog_list=["trend"], random_seed=3,
+        accelerator="cpu", enable_progress_bar=False, logger=False,
+    )
+    calls = {"_prepare_fit": 0}
+    prepare_fit = NeuralForecast._prepare_fit
+
+    def counting(self, *args, **kw):
+        calls["_prepare_fit"] += 1
+        return prepare_fit(self, *args, **kw)
+
+    monkeypatch.setattr(NeuralForecast, "_prepare_fit", counting)
+    nf = NeuralForecast(models=[MLP(**kwargs)], freq="ME")
+    nf.fit(df, prediction_intervals=PredictionIntervals(n_windows=2))
+    assert calls["_prepare_fit"] == 1
+
+    # same scores as a backtest that builds its own dataset
+    cv = NeuralForecast(models=[MLP(**kwargs)], freq="ME").cross_validation(
+        df, n_windows=2
+    )
+    pd.testing.assert_series_equal(
+        nf._cs_df["MLP"], (cv["MLP"] - cv["y"]).abs(), check_names=False
+    )
+
+    calls["_prepare_fit"] = 0
+    nf.cross_validation(
+        df, n_windows=2, refit=True, level=[80],
+        prediction_intervals=PredictionIntervals(n_windows=2),
+    )
+    assert calls["_prepare_fit"] == 2
+
+
 # test cross_validation with refit
 def test_neural_forecast_refit(setup_airplane_data):
     AirPassengersPanel_train, _ = setup_airplane_data

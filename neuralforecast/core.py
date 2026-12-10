@@ -2402,9 +2402,18 @@ class NeuralForecast:
                 )
             }
 
+        # Conformal calibration runs right after `fit` built `self.dataset` from
+        # this same `df`. Rebuilding it only changes the local scalers and the
+        # categorical vocabulary, so without those the stored one is reused.
+        reuse_dataset = (
+            self._add_level
+            and self.local_scaler_type is None
+            and not self._has_categorical()
+        )
+
         try:
             # Process and save new dataset in self
-            if df is not None:
+            if df is not None and not reuse_dataset:
                 validate_freq(df[time_col], self.freq)
                 # Reset any stale vocabulary and build it from the training
                 # portion only.
@@ -3257,17 +3266,19 @@ class NeuralForecast:
             )
 
         self._add_level = True
-        cv_results = self.cross_validation(
-            df=df,
-            static_df=static_df,
-            n_windows=self.prediction_intervals.n_windows,
-            step_size=step_size,
-            val_size=val_size,
-            id_col=id_col,
-            time_col=time_col,
-            target_col=target_col,
-        )
-        self._add_level = False
+        try:
+            cv_results = self.cross_validation(
+                df=df,
+                static_df=static_df,
+                n_windows=self.prediction_intervals.n_windows,
+                step_size=step_size,
+                val_size=val_size,
+                id_col=id_col,
+                time_col=time_col,
+                target_col=target_col,
+            )
+        finally:
+            self._add_level = False
 
         kept = [time_col, id_col, "cutoff"]
         # conformity score for each model
