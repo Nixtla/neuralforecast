@@ -794,6 +794,50 @@ def test_make_future_dataframe_with_unsorted_df(engine):
         pd.testing.assert_frame_equal(result, expected)
 
 
+
+@pytest.mark.parametrize("engine", ["pandas", "polars"])
+def test_fit_predict_cv_with_unsorted_df(engine):
+    series, static_df = generate_series(
+        4, min_length=30, max_length=40, n_static_features=1, equal_ends=True
+    )
+    series["x"] = np.random.default_rng(0).random(len(series))
+    shuffled = series.sample(frac=1, random_state=0)
+    freq = "D"
+    if engine == "polars":
+        series, shuffled = polars.from_pandas(series), polars.from_pandas(shuffled)
+        static_df = polars.from_pandas(static_df)
+        freq = "1d"
+
+    def run(df):
+        nf = NeuralForecast(
+            models=[
+                MLP(
+                    h=3,
+                    input_size=6,
+                    hist_exog_list=["x"],
+                    stat_exog_list=["static_0"],
+                    max_steps=2,
+                    random_seed=1,
+                    enable_progress_bar=False,
+                    logger=False,
+                )
+            ],
+            freq=freq,
+        )
+        nf.fit(df, static_df=static_df)
+        return (
+            nf.predict(),
+            nf.predict(df=df, static_df=static_df),
+            nf.cross_validation(df, static_df=static_df, n_windows=2, step_size=3),
+        )
+
+    for result, expected in zip(run(shuffled), run(series)):
+        if engine == "polars":
+            polars.testing.assert_frame_equal(result, expected)
+        else:
+            pd.testing.assert_frame_equal(result, expected)
+
+
 def test_cross_validation_use_fitted_validation_errors():
     """`use_fitted=True` rejects incompatible argument combinations."""
     h = 5
