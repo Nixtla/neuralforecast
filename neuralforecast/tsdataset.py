@@ -16,6 +16,7 @@ import torch
 import utilsforecast.processing as ufp
 from torch.utils.data import DataLoader, Dataset
 from utilsforecast.compat import DataFrame, pl_Series
+from utilsforecast.validation import validate_format
 
 
 class TimeSeriesLoader(DataLoader):
@@ -413,9 +414,18 @@ class TimeSeriesDataset(BaseTimeSeriesDataset):
 
     @staticmethod
     def from_df(df, static_df=None, id_col="unique_id", time_col="ds", target_col="y"):
-        ids, times, data, indptr, sort_idxs = ufp.process_df(
-            df, id_col, time_col, target_col
-        )
+        # Same outputs as ufp.process_df, but an unsorted frame is reordered once
+        # upfront, which is faster than processing it and gathering afterwards.
+        validate_format(df, id_col, time_col, target_col)
+        sort_idxs = ufp.maybe_compute_sort_indices(df, id_col, time_col)
+        if sort_idxs is not None:
+            df = ufp.take_rows(df, sort_idxs)
+        id_counts = ufp.counts_by_id(df, id_col)
+        ids = id_counts[id_col]
+        indptr = np.append(0, id_counts["counts"].to_numpy().cumsum()).astype(np.int32)
+        data = ufp.value_cols_to_numpy(df, id_col, time_col, target_col)
+        ds = df[time_col].to_numpy()
+        times = ds[indptr[1:] - 1]
         if static_df is not None:
             static_df = TimeSeriesDataset._align_static_df(static_df, ids, id_col)
         static, static_cols = TimeSeriesDataset._extract_static_features(
@@ -446,9 +456,6 @@ class TimeSeriesDataset(BaseTimeSeriesDataset):
             indptr=indptr,
             y_idx=0,
         )
-        ds = df[time_col].to_numpy()
-        if sort_idxs is not None:
-            ds = ds[sort_idxs]
         return dataset, indices, dates, ds
 
 

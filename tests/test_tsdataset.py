@@ -4,6 +4,7 @@ import polars
 import pyarrow.parquet as pq
 import pytest
 import torch
+import utilsforecast.processing as ufp
 
 from neuralforecast._serialization import decode_dataset, encode_dataset
 from neuralforecast.tsdataset import (
@@ -36,6 +37,55 @@ def test_sort_df(setup_data):
     )
     np.testing.assert_array_equal(indices, pd.Series(sorted_temporal_df["unique_id"].unique()))
     np.testing.assert_array_equal(dates, temporal_df.groupby("unique_id", observed=True)["ds"].max().values)
+
+
+
+@pytest.mark.parametrize("id_kind", ["str", "categorical", "polars"])
+def test_from_df_unsorted_matches_sorted(id_kind):
+    rng = np.random.default_rng(0)
+    names = [f"s{i}" for i in range(12)]  # s10 and s11 sort before s2
+    sizes = rng.integers(5, 15, size=len(names))
+    df = pd.DataFrame(
+        {
+            "unique_id": np.repeat(names, sizes),
+            "ds": np.concatenate(
+                [pd.date_range("2000-01-01", periods=n, freq="D") for n in sizes]
+            ),
+        }
+    )
+    df["y"] = rng.random(len(df))
+    df["x0"] = rng.random(len(df))
+    df["x1"] = rng.integers(0, 5, len(df))
+    static_df = pd.DataFrame({"unique_id": names[::-1], "s0": np.arange(12.0)})
+    if id_kind == "categorical":
+        df["unique_id"] = df["unique_id"].astype("category")
+    shuffled = df.sample(frac=1, random_state=1)
+    sorted_df = df.sort_values(["unique_id", "ds"])
+    if id_kind == "polars":
+        shuffled = polars.from_pandas(shuffled)
+        sorted_df = polars.from_pandas(sorted_df)
+        static_df = polars.from_pandas(static_df)
+
+    ids, times, data, indptr, sort_idxs = ufp.process_df(
+        shuffled, "unique_id", "ds", "y"
+    )
+    assert sort_idxs is not None
+    expected_ds = shuffled["ds"].to_numpy()[sort_idxs]
+    expected, *_ = TimeSeriesDataset.from_df(sorted_df, static_df=static_df)
+    for frame in (shuffled, sorted_df):
+        dataset, uids, last_dates, ds = TimeSeriesDataset.from_df(
+            frame, static_df=static_df
+        )
+        assert dataset == expected
+        np.testing.assert_array_equal(
+            dataset.temporal[:, :-1].numpy(), data.astype(np.float32)
+        )
+        np.testing.assert_array_equal(dataset.indptr, indptr)
+        assert uids.to_list() == ids.to_list() == sorted(names)
+        np.testing.assert_array_equal(np.asarray(last_dates), times)
+        np.testing.assert_array_equal(ds, expected_ds)
+        expected_static = [float(11 - int(uid[1:])) for uid in uids.to_list()]
+        np.testing.assert_array_equal(dataset.static[:, 0].numpy(), expected_static)
 
 
 def test_data_module(setup_data):
