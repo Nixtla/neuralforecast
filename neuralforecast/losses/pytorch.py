@@ -1937,7 +1937,7 @@ class DistributionLoss(_BaseLoss):
     This PyTorch module wraps the `torch.distribution` classes allowing it to
     interact with NeuralForecast models modularly. It shares the negative
     log-likelihood as the optimization objective and a sample method to
-    generate empirically the quantiles defined by the `level` list.
+    generate the quantiles defined by the `level` list.
 
     Additionally, it implements a distribution transformation that factorizes the
     scale-dependent likelihood parameters into a base scale and a multiplier
@@ -1956,7 +1956,7 @@ class DistributionLoss(_BaseLoss):
         distribution (str): Identifier of a torch.distributions.Distribution class.
         level (float list): Confidence levels for prediction intervals.
         quantiles (float list): Alternative to level list, target quantiles.
-        num_samples (int): Number of samples for the empirical quantiles.
+        num_samples (int): Number of samples for the empirical summaries.
         return_params (bool): Whether or not return the Distribution parameters.
         horizon_weight (Tensor): Tensor of size h, weight for each timestamp of the forecasting window.
 
@@ -2098,12 +2098,13 @@ class DistributionLoss(_BaseLoss):
 
     def sample(self, distr_args: torch.Tensor, num_samples: Optional[int] = None):
         """
-        Construct the empirical quantiles from the estimated Distribution,
-        sampling from it `num_samples` independently.
+        Draw independent samples and return their mean and the requested quantiles.
+        Normal quantiles at interior probabilities use the inverse CDF. Endpoint
+        probabilities and other distributions use empirical sample quantiles.
 
         Args:
             distr_args (torch.Tensor): Constructor arguments for the underlying Distribution type.
-            num_samples (int, optional): Overwrite number of samples for the empirical quantiles. Defaults to None.
+            num_samples (int, optional): Overwrite the number of independent samples. Defaults to None.
 
         Returns:
             tuple: Tuple with samples, sample mean, and quantiles.
@@ -2123,8 +2124,16 @@ class DistributionLoss(_BaseLoss):
 
         # Compute quantiles
         quantiles_device = self.quantiles.to(distr_args[0].device)
-        quants = torch.quantile(input=samples, q=quantiles_device, dim=-1)
-        quants = quants.permute(1, 2, 3, 0)  # [Q, B, H, N] -> [B, H, N, Q]
+        if isinstance(distr, Normal):
+            with torch.no_grad():
+                quants = distr.icdf(quantiles_device[:, None, None, None])
+                quants = quants.permute(1, 2, 3, 0)
+            sample_min, sample_max = torch.aminmax(samples, dim=-1, keepdim=True)
+            quants = torch.where(quantiles_device == 0, sample_min, quants)
+            quants = torch.where(quantiles_device == 1, sample_max, quants)
+        else:
+            quants = torch.quantile(input=samples, q=quantiles_device, dim=-1)
+            quants = quants.permute(1, 2, 3, 0)  # [Q, B, H, N] -> [B, H, N, Q]
 
         return samples, sample_mean, quants
 
