@@ -52,6 +52,11 @@ def _patch(monkeypatch, trainer_cls, device_count):
         "neuralforecast.common._base_model.TimeSeriesDataModule", _DataModule
     )
     monkeypatch.setattr("neuralforecast.common._base_model.pl.Trainer", trainer_cls)
+    # The stand-in trainers hold no prediction data to release.
+    monkeypatch.setattr(
+        "neuralforecast.common._base_model.BaseModel._release_predict_data",
+        lambda self, trainer: None,
+    )
     monkeypatch.setattr(
         "neuralforecast.common._base_model.torch.cuda.device_count",
         lambda: device_count,
@@ -146,9 +151,11 @@ def test_decompose_real_model_matches_predict(model_cls):
     assert model.decompose_forecast is False
 
 
-def test_decompose_real_model_resets_flag_when_forward_fails(monkeypatch):
+@pytest.mark.parametrize("training", [True, False], ids=["train", "eval"])
+def test_decompose_real_model_resets_flag_when_forward_fails(monkeypatch, training):
     dataset = _air_passengers_dataset()
     model = _real_model(NHITS)
+    model.train(training)
 
     def boom(*args, **kwargs):
         raise RuntimeError("forward failed")
@@ -158,3 +165,4 @@ def test_decompose_real_model_resets_flag_when_forward_fails(monkeypatch):
         model.decompose(dataset=dataset)
 
     assert model.decompose_forecast is False
+    assert model.training is training

@@ -2,6 +2,7 @@ __all__ = ['NeuralForecast']
 
 
 import functools
+import inspect
 import io
 import json
 import os
@@ -9,7 +10,7 @@ import pickle
 import warnings
 from copy import deepcopy
 from itertools import chain
-from typing import Any, Dict, List, Optional, Sequence, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import fsspec
 import numpy as np
@@ -35,7 +36,7 @@ from neuralforecast._serialization import (
     load_tensors,
     save_tensors,
 )
-from neuralforecast.common.enums import ExplainerEnum
+from neuralforecast.common.enums import ALL_EXPLAINERS, ExplainerEnum
 from neuralforecast.models import (
     GRU,
     KAN,
@@ -445,6 +446,36 @@ def _load_v1_dataset(path, files, allow_pickle):
         return pickle.load(f)
 
 
+_RESERVED_EXPLAINER_KWARGS = {
+    "inputs",
+    "baselines",
+    "target",
+    "additional_forward_args",
+    "return_convergence_delta",
+    "feature_mask",
+}
+
+
+def _validate_explainer_kwargs(explainer_class, explainer_kwargs):
+    reserved = sorted(_RESERVED_EXPLAINER_KWARGS.intersection(explainer_kwargs))
+    if reserved:
+        raise ValueError(
+            f"The explainer_kwargs keys {reserved} are reserved because "
+            "NeuralForecast builds the inputs itself and relies on Captum's defaults."
+        )
+    params = inspect.signature(explainer_class.attribute).parameters
+    accepted = set(params) - _RESERVED_EXPLAINER_KWARGS - {"self"}
+    unknown = sorted(set(explainer_kwargs) - accepted)
+    if unknown:
+        name = explainer_class.__name__
+        hint = (
+            f"Accepted keys are: {sorted(accepted)}."
+            if accepted
+            else f"{name} takes no extra arguments."
+        )
+        raise ValueError(f"Unknown explainer_kwargs for {name}: {unknown}. {hint}")
+
+
 _type2scaler = {
     "standard": LocalStandardScaler,
     "robust": lambda: LocalRobustScaler(scale="mad"),
@@ -663,15 +694,50 @@ class NeuralForecast:
             )
         return df
 
-    def _scalers_fit_transform(self, dataset: TimeSeriesDataset) -> None:
-        self.scalers_, self.static_scalers_ = {}, {}
-        if self.local_scaler_type is not None:
-            for i, col in enumerate(dataset.temporal_cols):
-                if col in ("available_mask", "sample_weight") or col in self.categorical_vocab_:
-                    continue
-                ga = GroupedArray(dataset.temporal[:, i].numpy(), dataset.indptr)
-                self.scalers_[col] = _type2scaler[self.local_scaler_type]().fit(ga)
-                dataset.temporal[:, i] = torch.from_numpy(self.scalers_[col].transform(ga))
+    def _fit_temporal_scalers(
+        self,
+        dataset: TimeSeriesDataset,
+        test_size: int = 0,
+        step_size: int = 1,
+        previous_scalers: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        scalers: Dict[str, Any] = {}
+        if self.local_scaler_type is None:
+            return scalers
+
+        # Fit on the available rows only, so masked rows don't move the stats.
+        mask_idx = dataset.temporal_cols.get_loc("available_mask")
+        fit_rows = dataset.temporal[:, mask_idx].numpy().astype(bool)
+        if test_size:
+            lengths = np.diff(dataset.indptr)
+            sizes = lengths - test_size
+            # A short series enters CV at the first step with available history.
+            late = sizes <= 0
+            sizes[late] = np.minimum(lengths[late], (sizes[late] - 1) % step_size + 1)
+            for start, size, end in zip(dataset.indptr[:-1], sizes, dataset.indptr[1:]):
+                fit_rows[start + size : end] = False
+        fit_indptr = np.append(0, np.cumsum(fit_rows))[dataset.indptr]
+
+        skip = ("available_mask", "sample_weight", *self.categorical_vocab_)
+        for i, col in enumerate(dataset.temporal_cols):
+            if col in skip:
+                continue
+            values = dataset.temporal[:, i].numpy()
+            ga = GroupedArray(values, dataset.indptr)
+            if previous_scalers:
+                # A stored dataset already uses the scale of its previous fit.
+                values = previous_scalers[col].inverse_transform(ga)
+                ga = GroupedArray(values, dataset.indptr)
+            fit_ga = GroupedArray(values[fit_rows], fit_indptr)
+            scalers[col] = _type2scaler[self.local_scaler_type]().fit(fit_ga)
+            dataset.temporal[:, i] = torch.from_numpy(scalers[col].transform(ga))
+        return scalers
+
+    def _scalers_fit_transform(
+        self, dataset: TimeSeriesDataset, test_size: int = 0, step_size: int = 1
+    ) -> None:
+        self.scalers_ = self._fit_temporal_scalers(dataset, test_size, step_size)
+        self.static_scalers_ = {}
         if self.local_static_scaler_type is not None and dataset.static is not None:
             for i, col in enumerate(dataset.static_cols):
                 if col in self.categorical_vocab_:
@@ -710,7 +776,9 @@ class NeuralForecast:
             data[:, i] = self.scalers_[self.target_col].inverse_transform(ga)
         return data
 
-    def _prepare_fit(self, df, static_df, id_col, time_col, target_col):
+    def _prepare_fit(
+        self, df, static_df, id_col, time_col, target_col, test_size=0, step_size=1
+    ):
         # TODO: uids, last_dates and ds should be properties of the dataset class. See github issue.
         self.id_col = id_col
         self.time_col = time_col
@@ -731,8 +799,16 @@ class NeuralForecast:
             time_col=time_col,
             target_col=target_col,
         )
-        self._scalers_fit_transform(dataset)
+        self._scalers_fit_transform(dataset, test_size, step_size)
+        # `_check_nan` only allows missing values in rows with available_mask == 0.
+        dataset.temporal.masked_fill_(dataset.temporal.isnan(), 0.0)
         return dataset, uids, last_dates, ds
+
+    @staticmethod
+    def _has_missing(s) -> bool:
+        if isinstance(s, pl_Series) and not s.dtype.is_numeric():
+            return bool(s.is_null().any())
+        return bool(ufp.is_nan_or_none(s).any())
 
     def _check_nan(self, df, static_df, id_col, time_col, target_col):
         cols_with_nans = []
@@ -757,12 +833,12 @@ class NeuralForecast:
         for col in temporal_cols:
             if col == "sample_weight":
                 continue
-            if ufp.is_nan_or_none(df_to_check[col]).any():
+            if self._has_missing(df_to_check[col]):
                 cols_with_nans.append(col)
 
         if static_df is not None:
             for col in [x for x in static_df.columns if x != id_col]:
-                if ufp.is_nan_or_none(static_df[col]).any():
+                if self._has_missing(static_df[col]):
                     cols_with_nans.append(col)
 
         if cols_with_nans:
@@ -2022,6 +2098,7 @@ class NeuralForecast:
         engine=None,
         level: Optional[List[Union[int, float]]] = None,
         quantiles: Optional[List[float]] = None,
+        explainer_kwargs: Optional[dict] = None,
         **data_kwargs,
     ):
         """(BETA) - Explain with core.NeuralForecast.
@@ -2043,6 +2120,12 @@ class NeuralForecast:
             engine (spark session): Distributed engine for inference. Only used if df is a spark dataframe or if fit was called on a spark dataframe.
             level (list of ints or floats, optional): Confidence levels between 0 and 100.
             quantiles (list of floats, optional): Alternative to level, target quantiles to predict.
+            explainer_kwargs (dict, optional): Keyword arguments passed to the Captum
+                explainer's `attribute` method, for example `n_steps` or
+                `internal_batch_size` for IntegratedGradients, and
+                `perturbations_per_eval` or `n_samples` for ShapleyValueSampling.
+                Keys that NeuralForecast sets itself, such as `inputs` and
+                `baselines`, raise a `ValueError`.
             data_kwargs (kwargs): Extra arguments to be passed to the dataset within each model.
 
         Returns:
@@ -2050,6 +2133,13 @@ class NeuralForecast:
             predictions for all fitted `models`.
             explanations (dict): Dictionary of explanations for the predictions.
         """
+        if explainer_kwargs is None:
+            explainer_kwargs = {}
+        elif not isinstance(explainer_kwargs, dict):
+            raise TypeError("explainer_kwargs must be a dict or None.")
+        else:
+            explainer_kwargs = explainer_kwargs.copy()
+
         warnings.warn("This function is beta and subject to change.")
 
         if h is None:
@@ -2073,11 +2163,14 @@ class NeuralForecast:
             )
         if not hasattr(captum.attr, explainer):
             raise ValueError(f"Explainer {explainer} is not available in captum.")
-        if explainer not in ExplainerEnum.AllExplainers:
-            all_explainers = ", ".join(ExplainerEnum.AllExplainers)
+        if explainer not in ALL_EXPLAINERS:
+            all_explainers = ", ".join(ALL_EXPLAINERS)
             raise ValueError(
                 f"Explainer {explainer} is not supported. Supported explainers are: {all_explainers}."
             )
+
+        explainer_class = captum.attr.__dict__[explainer]
+        _validate_explainer_kwargs(explainer_class, explainer_kwargs)
 
         models_to_explain = []
         skipped_models = []
@@ -2148,7 +2241,7 @@ class NeuralForecast:
             error_msg = "No models support explanations with the current configuration. "
             if any(model.RECURRENT for model in self.models) and explainer == ExplainerEnum.IntegratedGradients:
                 error_msg += (
-                    f"{ExplainerEnum.IntegratedGradients} is not compatible with recurrent models. "
+                    f"{ExplainerEnum.IntegratedGradients.value} is not compatible with recurrent models. "
                     "Either set recurrent=False or use a different explainer. "
                 )
             error_msg += (
@@ -2192,7 +2285,8 @@ class NeuralForecast:
         self.models = models_to_explain
 
         explainer_config = {
-            "explainer": captum.attr.__dict__[explainer],
+            "explainer": explainer_class,
+            "explainer_kwargs": explainer_kwargs,
             "horizons": horizons,
             "output_index": outputs,
             "series": series,
@@ -2283,7 +2377,11 @@ class NeuralForecast:
 
         # When use_fitted=True we evaluate the already-fitted model on a new
         # holdout `df` without retraining.
-        restore_fitted_state = use_fitted and df is not None
+        # Conformal calibration also needs the full training dataset and its
+        # scalers back for the final fit after the internal backtest.
+        restore_fitted_state = use_fitted or (
+            self._add_level and self.local_scaler_type is not None
+        )
         _snapshot: Dict[str, object] = {}
         if restore_fitted_state:
             _snapshot = {
@@ -2332,9 +2430,17 @@ class NeuralForecast:
                         id_col=id_col,
                         time_col=time_col,
                         target_col=target_col,
+                        test_size=test_size,
+                        step_size=step_size,
                     )
                 )
             else:
+                if self.scalers_:
+                    dataset = deepcopy(self.dataset)
+                    self.scalers_ = self._fit_temporal_scalers(
+                        dataset, test_size, step_size, previous_scalers=self.scalers_
+                    )
+                    self.dataset = dataset
                 id_col, time_col, target_col = (
                     self.id_col,
                     self.time_col,
@@ -2496,11 +2602,12 @@ class NeuralForecast:
             use_fitted (bool, optional): Evaluate the already-fitted model on `df` without retraining
                 (transfer-learning cross-validation). Requires a previous `fit` call, `refit=False`,
                 `use_init_models=False`, and `prediction_intervals=None`. Local scalers, if any, are
-                refit per series on `df` and the fitted state (model weights, stored dataset, scalers)
-                is restored after CV completes. Defaults to False.
+                refit on the history before the first forecast for each series. The fitted model,
+                dataset and scalers are restored after CV completes. Defaults to False.
             verbose (bool): Print processing steps.
             refit (bool or int): Retrain model for each cross validation window.
-                If False, the models are trained at the beginning and then used to predict each window.
+                If False, the models and local temporal scalers are fitted once using the history
+                before the first forecast, then reused for the remaining windows.
                 If positive int, the models are retrained every `refit` windows.
             id_col (str): Column that identifies each serie.
             time_col (str): Column that identifies each timestep, its values can be timestamps or integers. Defaults to 'ds'.
@@ -2738,67 +2845,70 @@ class NeuralForecast:
                     f"Model {model} is multivariate. Insample predictions are not supported for multivariate models."
                 )
 
-        # Process each series separately
-        fcsts_dfs = []
-        series_spans = []
+        # Each series keeps its history up to `stop`, and its forecast span starts
+        # `forefront_offset` steps in so the windows end on the last insample step.
+        sizes = np.diff(self.dataset.indptr)
+        _, forefront_offsets = np.divmod(sizes - test_size - self.h, step_size)
+        starts = self.dataset.indptr[:-1]
+        stops = self.dataset.indptr[1:] - test_size
+        forecast_sizes = stops - starts - forefront_offsets
 
-        for i in range(self.dataset.n_groups):
-            # Calculate series-specific length and offset
-            series_length = self.dataset.indptr[i + 1] - self.dataset.indptr[i]
-            _, forefront_offset = np.divmod(
-                (series_length - test_size - self.h), step_size
-            )
-            start = self.dataset.indptr[i]
-            stop = self.dataset.indptr[i + 1] - test_size
-            times = self.ds[start + forefront_offset : stop]
-            forecast_size = len(times)
-            series_fcsts_df = _insample_times(
-                times=times,
-                uids=self.uids[i : i + 1],
-                indptr=np.array([0, forecast_size]),
-                h=self.h,
-                freq=self.freq,
-                step_size=step_size,
-                id_col=self.id_col,
-                time_col=self.time_col,
-            )
+        times_idxs = np.concatenate(
+            [
+                np.arange(start + offset, stop)
+                for start, offset, stop in zip(starts, forefront_offsets, stops)
+            ]
+        )
+        fcsts_df = _insample_times(
+            times=self.ds[times_idxs],
+            uids=self.uids,
+            indptr=np.append(0, np.cumsum(forecast_sizes)),
+            h=self.h,
+            freq=self.freq,
+            step_size=step_size,
+            id_col=self.id_col,
+            time_col=self.time_col,
+        )
 
-            fcsts_dfs.append(series_fcsts_df)
-            series_spans.append((start, stop, forecast_size))
-
-        # Combine all series forecasts DataFrames
-        fcsts_df = ufp.vertical_concat(fcsts_dfs, match_categories=False)
+        # Series with the same trimmed length and forecast span produce the same
+        # windows, so they can be predicted together instead of one at a time.
+        groups: Dict[Tuple[int, int], List[int]] = {}
+        for i, key in enumerate(zip(stops - starts, forecast_sizes)):
+            groups.setdefault(key, []).append(i)
 
         h_backup = self.h
-        fcst_list = []
-        # Generate predictions for each dataset
-        for i, (start, stop, forecast_size) in enumerate(series_spans):
-            # Copy one series at a time, retaining context before the first origin.
+        series_fcsts: List[Optional[np.ndarray]] = [None] * self.dataset.n_groups
+        for (trimmed_size, forecast_size), idxs in groups.items():
+            idxs_arr = np.array(idxs)
+            temporal_idxs = np.concatenate(
+                [np.arange(starts[i], stops[i]) for i in idxs]
+            )
             trimmed_dataset = TimeSeriesDataset(
-                temporal=self.dataset.temporal[start:stop],
+                temporal=self.dataset.temporal[temporal_idxs],
                 temporal_cols=self.dataset.temporal_cols,
                 static=None
                 if self.dataset.static is None
-                else self.dataset.static[i : i + 1],
+                else self.dataset.static[idxs_arr],
                 static_cols=self.dataset.static_cols,
-                indptr=np.array([0, stop - start]),
+                indptr=np.arange(len(idxs) + 1) * trimmed_size,
                 y_idx=self.dataset.y_idx,
             )
             # The forecast span excludes the earlier context kept in the dataset.
-            self.h = forecast_size
+            self.h = int(forecast_size)
             fcsts, cols = self._generate_forecasts(
                 dataset=trimmed_dataset,
-                uids=self.uids[i : i + 1],
+                uids=ufp.take_rows(self.uids, idxs_arr),
                 quantiles_=quantiles_,
                 level_=level_,
                 has_level=has_level,
                 step_size=step_size,
                 h=None,
             )
-            fcst_list.append(fcsts)
-
-        fcsts = np.vstack(fcst_list)
+            # Rows come out series by series, in the order of `idxs`.
+            for i, series_fcst in zip(idxs, np.split(fcsts, len(idxs))):
+                series_fcsts[i] = series_fcst
         self.h = h_backup
+        fcsts = np.vstack(series_fcsts)
 
         # Add original y values
         original_y = {

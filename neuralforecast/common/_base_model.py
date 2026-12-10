@@ -35,7 +35,7 @@ from neuralforecast._serialization import (
     registered_classes,
     save_tensors,
 )
-from neuralforecast.common.enums import ExplainerEnum
+from neuralforecast.common.enums import ADDITIVE_EXPLAINERS
 from neuralforecast.tsdataset import (
     BaseTimeSeriesDataset,
     TimeSeriesDataModule,
@@ -882,6 +882,19 @@ class BaseModel(pl.LightningModule):
         ):
             self.loss.update_quantile(q=quantiles)
 
+    def _fit_trainer_kwargs(self, val_size):
+        kwargs = self.trainer_kwargs.copy()
+        if val_size == 0:
+            callbacks = kwargs.get("callbacks") or []
+            if isinstance(callbacks, pl.Callback):
+                callbacks = [callbacks]
+            # Validation is scheduled by steps, so checkpoints are only saved when it
+            # runs. Keep it for checkpointing and for callbacks that monitor a metric.
+            monitored = any(getattr(cb, "monitor", None) is not None for cb in callbacks)
+            if not monitored and not kwargs.get("enable_checkpointing"):
+                kwargs.setdefault("limit_val_batches", 0)
+        return kwargs
+
     def _fit_distributed(
         self,
         distributed_config,
@@ -934,7 +947,7 @@ class BaseModel(pl.LightningModule):
         use_gpu = _is_gpu_accelerator(accelerator)
         # resolve "auto" once on the driver so the workers use the same accelerator
         # (otherwise Lightning resolves it again on each worker, e.g. to MPS)
-        trainer_kwargs = dict(self.trainer_kwargs)
+        trainer_kwargs = self._fit_trainer_kwargs(val_size)
         if accelerator == "auto":
             trainer_kwargs["accelerator"] = "gpu" if use_gpu else "cpu"
         distributor = TorchDistributor(
@@ -978,14 +991,15 @@ class BaseModel(pl.LightningModule):
         else:
             datamodule_constructor = _DistributedTimeSeriesDataModule
 
-        dataloader_kwargs = (
-            self.dataloader_kwargs if self.dataloader_kwargs is not None else {}
-        )
+        # Explicit dataloader_kwargs override drop_last_loader and shuffle_train.
+        dataloader_kwargs = dict(self.dataloader_kwargs or {})
+        drop_last = dataloader_kwargs.pop("drop_last", self.drop_last_loader)
+        shuffle_train = dataloader_kwargs.pop("shuffle", shuffle_train)
         datamodule = datamodule_constructor(
             dataset=dataset,
             batch_size=batch_size,
             valid_batch_size=valid_batch_size,
-            drop_last=self.drop_last_loader,
+            drop_last=drop_last,
             shuffle_train=shuffle_train,
             **dataloader_kwargs,
         )
@@ -1012,7 +1026,7 @@ class BaseModel(pl.LightningModule):
 
         if is_local:
             model = self
-            trainer = pl.Trainer(**model.trainer_kwargs)
+            trainer = pl.Trainer(**self._fit_trainer_kwargs(val_size))
             trainer.fit(model, datamodule=datamodule)
             model.metrics = trainer.callback_metrics
             model.__dict__.pop("_trainer", None)
@@ -1103,7 +1117,8 @@ class BaseModel(pl.LightningModule):
             avg_loss,
             batch_size=int(count),
         )
-        self.valid_trajectories.append((self.global_step, avg_loss))
+        if self._trainer is None or not self.trainer.sanity_checking:
+            self.valid_trajectories.append((self.global_step, avg_loss))
         self.validation_step_outputs.clear()  # free memory (compute `avg_loss` per epoch)
 
     def serialize(self) -> bytes:
@@ -2827,10 +2842,28 @@ class BaseModel(pl.LightningModule):
 
         return fcsts
 
+    def _release_predict_data(self, trainer):
+        """Detach the prediction data from a trainer the model still references.
+
+        Lightning keeps the model linked to its last trainer, and the trainer keeps
+        the datamodule and the cached batches, so the prediction dataset would stay
+        in memory until the next call. Uses private attributes, checked against
+        pytorch-lightning 2.6.
+        """
+        # Replacing the list keeps the batches returned to the caller intact.
+        trainer.predict_loop._predictions = []
+        trainer._data_connector.attach_data(self)
+        trainer.datamodule = None
+
     def _predict_with_trainer(self, trainer, datamodule):
+        # Lightning doesn't restore train mode if predict raises, and doesn't force
+        # it at the start of the next fit.
+        was_training = self.training
         try:
             return trainer.predict(self, datamodule=datamodule)
         finally:
+            self.train(was_training)
+            self._release_predict_data(trainer)
             self.n_predicts = 1
             self.h = self.horizon_backup
             self.predict_horizon = self.horizon_backup
@@ -2995,6 +3028,7 @@ class BaseModel(pl.LightningModule):
 
         self.predict_step_size = step_size
         self.decompose_forecast = True
+        was_training = self.training
         try:
             datamodule = TimeSeriesDataModule(
                 dataset=dataset,
@@ -3002,12 +3036,16 @@ class BaseModel(pl.LightningModule):
                 **data_module_kwargs,
             )
             trainer = pl.Trainer(**self._inference_trainer_kwargs())
-            fcsts = trainer.predict(self, datamodule=datamodule)
+            try:
+                fcsts = trainer.predict(self, datamodule=datamodule)
+            finally:
+                self._release_predict_data(trainer)
             fcsts = torch.vstack(fcsts)
             return tensor_to_numpy(fcsts)
         finally:
             # Forecast mode again even when predict raises.
             self.decompose_forecast = False
+            self.train(was_training)
 
     def _predict_step_wrapper(
         self,
@@ -3094,6 +3132,7 @@ class BaseModel(pl.LightningModule):
         y_hat_shape,
         recursive_step=0,
     ):
+        explainer_kwargs = self.explainer_config.get("explainer_kwargs") or {}
         add_dim = False
         if len(y_hat_shape) == 3:
             y_hat_shape = y_hat_shape + (1,)
@@ -3360,7 +3399,9 @@ class BaseModel(pl.LightningModule):
                             output_index=output_idx,
                         )
                     attributor = self.explainer_config["explainer"](forward_fn)
-                    attributions = attributor.attribute(input_batch)
+                    attributions = attributor.attribute(
+                        input_batch, **explainer_kwargs
+                    )
 
                     if self.MULTIVARIATE:
                         insample_explanations[:, i, j, k, :, :, 0] = attributions[0]
@@ -3409,9 +3450,7 @@ class BaseModel(pl.LightningModule):
 
         explainer_class = self.explainer_config["explainer"]
         explainer_name = explainer_class.__name__ if hasattr(explainer_class, '__name__') else str(explainer_class)
-        additive_explainers = ExplainerEnum.AdditiveExplainers
-
-        if explainer_name in additive_explainers:
+        if explainer_name in ADDITIVE_EXPLAINERS:
             baseline_stat_exog = stat_exog * 0 if stat_exog is not None else None
             if self.RECURRENT:
                 baseline_predictions = self._predict_step_recurrent_batch(

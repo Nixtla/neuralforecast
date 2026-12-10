@@ -1,9 +1,13 @@
+import functools
+import gc
 import os
 import platform
 import shutil
 import sys
 import tempfile
 import warnings
+import weakref
+from copy import deepcopy
 from datetime import date
 from pathlib import Path
 from unittest.mock import patch
@@ -41,6 +45,7 @@ from neuralforecast.auto import (
     TSMixerx,
     VanillaTransformer,
 )
+import neuralforecast.common._base_model as _base_model
 from neuralforecast.common.enums import ExplainerEnum
 from neuralforecast.core import (
     LSTM,
@@ -263,10 +268,70 @@ def test_cross_validation_without_df_uses_stored_dataset(
     nf = NeuralForecast(models=models, freq=freq, local_scaler_type=local_scaler_type)
     nf.fit(df, **col_kwargs)
     # use_init_models resets to the same seeded weights before each run
-    cv_with_df = nf.cross_validation(df, use_init_models=True, **col_kwargs)
+    # Start from the dataset prepared by fit, including its full-history scalers.
     # No column kwargs here: the stored dataset's column names must be preserved.
     cv_no_df = nf.cross_validation(use_init_models=True)
+    cv_with_df = nf.cross_validation(df, use_init_models=True, **col_kwargs)
     assert_frame_equal(cv_no_df, cv_with_df)
+
+
+def test_cross_validation_local_scaler_ignores_test_targets():
+    df = generate_series(2, min_length=30, max_length=40, equal_ends=True)
+    shifted = df.copy()
+    test_rows = df.groupby("unique_id", observed=True).tail(5).index
+    shifted.loc[test_rows, "y"] += 1000
+
+    def run(data):
+        model = MLP(
+            h=3, input_size=6, max_steps=2, val_check_steps=1,
+            scaler_type="identity", accelerator="cpu", logger=False,
+            enable_progress_bar=False,
+        )
+        nf = NeuralForecast(models=[model], freq="D", local_scaler_type="standard")
+        cv = nf.cross_validation(data, n_windows=2, step_size=2, val_size=3)
+        first = cv.groupby("unique_id", observed=True).head(3)
+        fitted = nf.models[0]
+        return fitted.train_trajectories, fitted.valid_trajectories, first.MLP
+
+    before, after = run(df), run(shifted)
+    for original, perturbed in zip(before, after):
+        np.testing.assert_array_equal(original, perturbed)
+
+
+def test_cross_validation_local_scaler_round_trip():
+    df = generate_series(2, min_length=30, max_length=40, equal_ends=True)
+    long_series, short_series = (g for _, g in df.groupby("unique_id", observed=True))
+    df = pd.concat([long_series, short_series.tail(8)])
+    model = MLP(
+        h=3, input_size=6, max_steps=1, accelerator="cpu",
+        enable_progress_bar=False, logger=False,
+    )
+    nf = NeuralForecast(models=[model], freq="D", local_scaler_type="standard")
+    cv = nf.cross_validation(df, n_windows=None, test_size=9, step_size=3)
+    scaled = nf.dataset.temporal[:, nf.dataset.y_idx].numpy().copy()
+    expected = df.sort_values(["unique_id", "ds"]).y.to_numpy()
+    cutoffs = cv.groupby("unique_id", observed=True).cutoff.min()
+    for uid, start, end in zip(nf.uids, nf.dataset.indptr[:-1], nf.dataset.indptr[1:]):
+        history = df.loc[(df.unique_id == uid) & (df.ds <= cutoffs[uid]), "y"]
+        standardized = (expected[start:end] - history.mean()) / history.std(ddof=0)
+        np.testing.assert_allclose(scaled[start:end], standardized, atol=1e-5)
+    restored = nf._scalers_target_inverse_transform(scaled[:, None], nf.dataset.indptr)
+    np.testing.assert_allclose(restored[:, 0], expected, atol=1e-5)
+
+
+def test_fit_with_prediction_intervals_keeps_full_history_scaling():
+    # The conformal backtest scales on pre-cutoff history; the final fit must not.
+    df = generate_series(2, min_length=40, max_length=40, equal_ends=True)
+    model = MLP(
+        h=3, input_size=6, max_steps=1, accelerator="cpu",
+        enable_progress_bar=False, logger=False,
+    )
+    nf = NeuralForecast(models=[model], freq="D", local_scaler_type="standard")
+    nf.fit(df, prediction_intervals=PredictionIntervals(n_windows=2))
+    scaled = nf.dataset.temporal[:, nf.dataset.y_idx].numpy()
+    y = df.groupby("unique_id", observed=True).y
+    expected = np.concatenate([(g - g.mean()) / g.std(ddof=0) for _, g in y])
+    np.testing.assert_allclose(scaled, expected, atol=1e-5)
 
 
 # test cross_validation with refit
@@ -1040,6 +1105,44 @@ def test_predict_insample_diff_lengths(setup_models_for_insample):
         f"Shape mismatch in predict_insample: {len(forecasts)=}, {expected_size=}"
     )
 
+
+@pytest.mark.parametrize("step_size", [1, 3])
+def test_predict_insample_batches_series_by_length(step_size):
+    # Lengths alternate, so batching by length has to put the rows back in order.
+    lengths = [60, 80, 60, 80, 75]
+    df = pd.concat(
+        [
+            pd.DataFrame(
+                {
+                    "unique_id": f"id_{i}",
+                    "ds": pd.date_range("2000-01-01", periods=n, freq="D"),
+                    "y": np.sin(np.arange(n) / (i + 2)) + i,
+                }
+            )
+            for i, n in enumerate(lengths)
+        ]
+    )
+    nf = NeuralForecast(
+        models=[MLP(h=7, input_size=14, max_steps=2, scaler_type=None)], freq="D"
+    )
+    nf.fit(df)
+
+    model = nf.models[0]
+    with patch.object(model, "predict", wraps=model.predict) as predict:
+        batched = nf.predict_insample(step_size=step_size)
+    assert predict.call_count == len(set(lengths))
+
+    # Each series must get the same predictions as when it is predicted alone.
+    for uid, series_df in df.groupby("unique_id"):
+        nf_single = deepcopy(nf)
+        nf_single.dataset, nf_single.uids, _, nf_single.ds = (
+            TimeSeriesDataset.from_df(series_df)
+        )
+        single = nf_single.predict_insample(step_size=step_size)
+        expected = batched[batched["unique_id"] == uid].reset_index(drop=True)
+        pd.testing.assert_frame_equal(single, expected, rtol=1e-5, atol=1e-5)
+
+
 @pytest.mark.parametrize("step_size, test_size", [(7, 0), (9, 0), (7, 5), (9, 5)])
 def test_predict_insample_step_size(setup_airplane_data, step_size, test_size):
     AirPassengersPanel_train, _ = setup_airplane_data
@@ -1762,28 +1865,31 @@ def test_val_df_parameter_validation(setup_airplane_data):
         nf.fit(AirPassengersPanel_train, val_size=12, val_df=val_df)
 
 
-def test_val_df_equivalence_with_val_size(setup_airplane_data):
+@pytest.mark.parametrize("with_mask", [False, True], ids=["no_mask", "masked_val"])
+def test_val_df_equivalence_with_val_size(setup_airplane_data, with_mask):
     # Splitting off the last 12 rows per series as val_df and passing them
     # explicitly must produce the same valid_trajectories as using val_size=12
     # on the full training DataFrame (same combined dataset, same random seed).
     AirPassengersPanel_train, _ = setup_airplane_data
     val_size = 12
 
-    train_df = (
-        AirPassengersPanel_train.groupby("unique_id", observed=True)
-        .apply(lambda x: x.iloc[:-val_size])
-        .reset_index(drop=True)
-    )
-    val_df = (
-        AirPassengersPanel_train.groupby("unique_id", observed=True)
-        .tail(val_size)
-        .reset_index(drop=True)
-    )
+    df = AirPassengersPanel_train.copy()
+    # position from the end of each series, 0 being the last row
+    pos = df.groupby("unique_id", observed=True).cumcount(ascending=False)
+    is_val = pos < val_size
+    if with_mask:
+        # mask every other validation point: masked points must be ignored by
+        # the validation loss with both val_size and val_df, while the losses
+        # stay non-trivial (masking all of them would make them 0)
+        df["available_mask"] = np.where(is_val & (pos % 2 == 0), 0.0, 1.0)
+
+    train_df = df[~is_val].reset_index(drop=True)
+    val_df = df[is_val].reset_index(drop=True)
 
     model_kwargs = dict(h=12, input_size=24, max_steps=10, random_seed=42)
 
     nf_val_size = NeuralForecast(models=[NHITS(**model_kwargs)], freq="M")
-    nf_val_size.fit(AirPassengersPanel_train, val_size=val_size)
+    nf_val_size.fit(df, val_size=val_size)
 
     nf_val_df = NeuralForecast(models=[NHITS(**model_kwargs)], freq="M")
     nf_val_df.fit(train_df, val_df=val_df)
@@ -1845,7 +1951,14 @@ def test_val_df_predict_insample(backend, ragged):
 # drop_last_loader only drops training batches: with fewer series than
 # valid_batch_size, validation must still run
 @pytest.mark.parametrize("model_cls, kwargs", [(MLP, {}), (TSMixer, {"n_series": 3})])
-def test_drop_last_loader_keeps_validation(model_cls, kwargs):
+@pytest.mark.parametrize(
+    "loader_kwargs",
+    [
+        {"drop_last_loader": True},
+        {"dataloader_kwargs": {"drop_last": True}},
+    ],
+)
+def test_drop_last_loader_keeps_validation(model_cls, kwargs, loader_kwargs):
     df = AirPassengersPanel[["unique_id", "ds", "y"]]
     df = pd.concat(
         [df, df[df["unique_id"] == "Airline1"].assign(unique_id="Airline3")]
@@ -1857,12 +1970,50 @@ def test_drop_last_loader_keeps_validation(model_cls, kwargs):
         val_check_steps=2,
         batch_size=2,
         valid_batch_size=4,
-        drop_last_loader=True,
+        **loader_kwargs,
         **kwargs,
     )
     nf = NeuralForecast(models=[model], freq="ME")
     nf.fit(df, val_size=12)
     assert nf.models[0].valid_trajectories
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_fit_accepts_loader_args_in_dataloader_kwargs(explicit):
+    # Keys that are also named datamodule arguments must not be passed twice.
+    recorded = {}
+    real_datamodule = _base_model.TimeSeriesDataModule
+
+    class _RecordingDataModule(real_datamodule):
+        def __init__(self, *args, **kwargs):
+            recorded["drop_last"] = kwargs.get("drop_last")
+            recorded["shuffle_train"] = kwargs.get("shuffle_train")
+            super().__init__(*args, **kwargs)
+
+    df = AirPassengersPanel[["unique_id", "ds", "y"]]
+    loader_kwargs = {"drop_last": explicit, "shuffle": explicit, "pin_memory": False}
+    model = MLP(
+        h=12,
+        input_size=24,
+        max_steps=2,
+        val_check_steps=1,
+        # AirPassengersPanel has 2 series: a larger batch with drop_last=True would
+        # drop the only training batch.
+        batch_size=1,
+        drop_last_loader=not explicit,
+        dataloader_kwargs=dict(loader_kwargs),
+        enable_progress_bar=False,
+        logger=False,
+    )
+    nf = NeuralForecast(models=[model], freq="ME")
+    with patch.object(_base_model, "TimeSeriesDataModule", _RecordingDataModule):
+        nf.fit(df, val_size=12)
+
+    # `NeuralForecast` fits a copy, so assert on the fitted model, not on `model`.
+    assert nf.models[0].dataloader_kwargs == loader_kwargs
+    assert nf.models[0].valid_trajectories
+    # and pin the direction of the override on the loader the model actually built
+    assert recorded == {"drop_last": explicit, "shuffle_train": explicit}
 
 
 @pytest.mark.parametrize("model,expected_error", [
@@ -2603,6 +2754,124 @@ def test_level_column_names_match_across_paths(setup_airplane_data, level):
     assert from_predict == from_loss == from_conformal
 
 
+def test_explainability_forwards_explainer_kwargs(monkeypatch):
+    captum_attr = pytest.importorskip("captum.attr")
+    df = (
+        AirPassengersPanel.groupby("unique_id")
+        .head(16)[["unique_id", "ds", "y"]]
+        .reset_index(drop=True)
+    )
+    nf = NeuralForecast(
+        models=[
+            NHITS(
+                h=2,
+                input_size=4,
+                max_steps=1,
+                accelerator="cpu",
+                enable_progress_bar=False,
+            )
+        ],
+        freq="ME",
+    )
+    nf.fit(df=df)
+
+    original_attribute = captum_attr.IntegratedGradients.attribute
+    received_kwargs = []
+
+    @functools.wraps(original_attribute)
+    def recording_attribute(self, inputs, **kwargs):
+        received_kwargs.append(kwargs.copy())
+        return original_attribute(self, inputs, **kwargs)
+
+    monkeypatch.setattr(
+        captum_attr.IntegratedGradients, "attribute", recording_attribute
+    )
+    explainer_kwargs = {"n_steps": 2, "method": "riemann_middle"}
+
+    _, explanations = nf.explain(
+        horizons=[0],
+        explainer=ExplainerEnum.IntegratedGradients,
+        explainer_kwargs=explainer_kwargs,
+        verbose=False,
+    )
+
+    assert received_kwargs
+    assert all(kwargs == explainer_kwargs for kwargs in received_kwargs)
+    assert explanations["NHITS"]["insample"].shape[:4] == (2, 1, 1, 1)
+
+
+@pytest.mark.parametrize(
+    "explainer_kwargs,expected_exception,match",
+    [
+        (
+            {"unknown_option": 1},
+            ValueError,
+            "for IntegratedGradients:.*unknown_option.*Accepted keys.*n_steps",
+        ),
+        ({"baselines": 0}, ValueError, "reserved because NeuralForecast"),
+        ({"feature_mask": 0}, ValueError, "reserved because NeuralForecast"),
+        ([("n_steps", 2)], TypeError, "must be a dict"),
+    ],
+)
+def test_explainability_validates_explainer_kwargs(
+    explainer_kwargs, expected_exception, match
+):
+    nf = NeuralForecast(
+        models=[
+            NHITS(
+                h=2,
+                input_size=4,
+                max_steps=1,
+                accelerator="cpu",
+                enable_progress_bar=False,
+            )
+        ],
+        freq="ME",
+    )
+
+    with pytest.raises(expected_exception, match=match):
+        nf.explain(explainer_kwargs=explainer_kwargs, verbose=False)
+
+
+@pytest.fixture(scope="module")
+def explain_validation_nf():
+    # explain() skips distribution losses, so validation is all that runs
+    return NeuralForecast(
+        models=[MLP(h=2, input_size=4, loss=DistributionLoss("Normal"))],
+        freq="D",
+    )
+
+
+@pytest.mark.parametrize("explainer", [e.value for e in ExplainerEnum])
+def test_explain_accepts_supported_explainers(explainer, explain_validation_nf):
+    with pytest.raises(ValueError, match="No models support explanations"):
+        explain_validation_nf.explain(explainer=explainer)
+
+
+@pytest.mark.parametrize("explainer", ["Saliency", "Lime"])
+def test_explain_rejects_unsupported_explainers(explainer, explain_validation_nf):
+    with pytest.raises(ValueError) as exc_info:
+        explain_validation_nf.explain(explainer=explainer)
+
+    assert str(exc_info.value) == (
+        f"Explainer {explainer} is not supported. Supported explainers are: "
+        "IntegratedGradients, ShapleyValueSampling, InputXGradient."
+    )
+
+
+def test_explain_recurrent_model_error_names_the_explainer():
+    nf = NeuralForecast(
+        models=[RNN(h=2, input_size=4, recurrent=True)],
+        freq="D",
+    )
+
+    with pytest.raises(ValueError) as exc_info:
+        nf.explain(explainer="IntegratedGradients")
+
+    assert "IntegratedGradients is not compatible" in str(exc_info.value)
+    assert "ExplainerEnum" not in str(exc_info.value)
+
+
 @pytest.mark.parametrize("explainer", [ExplainerEnum.IntegratedGradients, ExplainerEnum.InputXGradient])
 @pytest.mark.parametrize("use_polars", [True, False])
 @pytest.mark.parametrize("horizons", [list(range(12)), [0, 5]])
@@ -3110,6 +3379,36 @@ def test_loss_valid_loss_quantiles_mismatch_raises(loss, valid_loss):
         NeuralForecast(models=[model], freq="M")
 
 
+@pytest.mark.parametrize("method", ["predict", "decompose"])
+@pytest.mark.parametrize("fail", [False, True], ids=["success", "failure"])
+def test_predict_releases_dataset(setup_airplane_data, monkeypatch, fail, method):
+    train_df, _ = setup_airplane_data
+    model = NLinear(h=12, input_size=24, accelerator="cpu", logger=False)
+
+    if fail:
+
+        def fail_forward(*args, **kwargs):
+            raise RuntimeError("prediction interrupted")
+
+        monkeypatch.setattr(model, "forward", fail_forward)
+
+    def predict():
+        dataset, *_ = TimeSeriesDataset.from_df(train_df)
+        if fail:
+            with pytest.raises(RuntimeError, match="prediction interrupted"):
+                getattr(model, method)(dataset)
+        else:
+            predictions = getattr(model, method)(dataset)
+            assert predictions.size > 0
+            assert np.isfinite(predictions).all()
+        return weakref.ref(dataset)
+
+    dataset_ref = predict()
+    gc.collect()
+    assert dataset_ref() is None
+    assert model.trainer.predict_loop.predictions == []
+
+
 def test_trainer_caching(setup_airplane_data):
     """Trainer is reused across predict calls and invalidated when kwargs change."""
     AirPassengersPanel_train, _ = setup_airplane_data
@@ -3168,3 +3467,56 @@ def test_predict_insample_uses_correct_static_per_series():
     b = ins[ins["unique_id"] == "B"]["NHITS"].to_numpy()
     # Same history, different static -> predictions must differ once static is aligned.
     assert not np.allclose(a, b), "series B was predicted with series A's static features"
+
+
+def _masked_gap_panel(gap_rows=(50, 55)):
+    df = AirPassengersPanel[["unique_id", "ds", "y"]].copy()
+    df["available_mask"] = 1
+    gap = df.groupby("unique_id").cumcount().between(*gap_rows)
+    df.loc[gap, "y"] = np.nan
+    df.loc[gap, "available_mask"] = 0
+    return df
+
+
+def _fit_masked(df, scaler, freq="ME"):
+    model = NHITS(
+        h=12,
+        input_size=24,
+        max_steps=2,
+        accelerator="cpu",
+        enable_progress_bar=False,
+        logger=False,
+    )
+    nf = NeuralForecast(models=[model], freq=freq, local_scaler_type=scaler)
+    nf.fit(df)
+    return nf
+
+
+# NaNs in rows with available_mask = 0 pass the NaN check and must not reach
+# the scalers or the loss
+@pytest.mark.parametrize("scaler", [None, "standard"])
+@pytest.mark.parametrize("backend", ["pandas", "polars"])
+def test_masked_nans_are_filled(scaler, backend):
+    df = _masked_gap_panel()
+    if backend == "polars":
+        nf = _fit_masked(polars.from_pandas(df), scaler, freq="1mo")
+    else:
+        nf = _fit_masked(df, scaler)
+    col = nf.dataset.temporal_cols.get_loc("y")
+    assert not torch.isnan(nf.dataset.temporal[:, col]).any()
+
+
+def test_local_scaler_ignores_masked_rows():
+    df = _masked_gap_panel()
+    nf = _fit_masked(df, "standard")
+    observed = df[df["available_mask"] == 1].groupby("unique_id")["y"]
+    expected = np.column_stack([observed.mean(), observed.std(ddof=0)])
+    np.testing.assert_allclose(nf.scalers_["y"].stats_, expected, rtol=1e-5)
+
+
+def test_fully_masked_series_fits():
+    df = _masked_gap_panel()
+    first = df["unique_id"] == df["unique_id"].iloc[0]
+    df.loc[first, "available_mask"] = 0
+    nf = _fit_masked(df, "standard")
+    assert not torch.isnan(nf.dataset.temporal).any()
