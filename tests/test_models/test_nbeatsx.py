@@ -2,7 +2,11 @@ from neuralforecast.auto import AutoNBEATSx, NBEATSx, RayOptions
 from neuralforecast.common._base_auto import MockTrial
 from neuralforecast.common._model_checks import check_model
 
-from .test_helpers import assert_prelu_slopes_are_independent, check_args
+from .test_helpers import (
+    assert_drop_redundant_linear,
+    assert_prelu_slopes_are_independent,
+    check_args,
+)
 
 
 def test_nbeatsx_model(suppress_warnings):
@@ -39,3 +43,7 @@ def test_nbeatsx_prelu_slopes_are_independent():
     model = NBEATSx(h=4, input_size=8, activation="PReLU", max_steps=1)
     for block in model.blocks:
         assert_prelu_slopes_are_independent(block.layers)
+
+
+def test_nbeatsx_drop_redundant_linear(tmp_path):
+    assert_drop_redundant_linear(NBEATSx, tmp_path)

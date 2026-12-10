@@ -295,6 +295,7 @@ class NBEATSBlock(nn.Module):
         basis: nn.Module,
         dropout_prob: float,
         activation: str,
+        drop_redundant_linear: bool = False,
     ):
         super().__init__()
 
@@ -302,9 +303,15 @@ class NBEATSBlock(nn.Module):
 
         assert activation in ACTIVATIONS, f"{activation} is not in {ACTIVATIONS}"
 
-        hidden_layers = [
-            nn.Linear(in_features=input_size, out_features=mlp_units[0][0])
-        ]
+        if drop_redundant_linear:
+            # The legacy input Linear feeds the first hidden Linear with no
+            # activation in between, so it collapses into it.
+            mlp_units = [[input_size, mlp_units[0][1]], *mlp_units[1:]]
+            hidden_layers = []
+        else:
+            hidden_layers = [
+                nn.Linear(in_features=input_size, out_features=mlp_units[0][0])
+            ]
         for layer in mlp_units:
             hidden_layers.append(nn.Linear(in_features=layer[0], out_features=layer[1]))
             hidden_layers.append(getattr(nn, activation)())
@@ -349,6 +356,7 @@ class NBEATS(BaseModel):
     `mlp_units`: List[List[int]], Structure of hidden layers for each stack type. Each internal list should contain the number of units of each hidden layer. Note that len(n_hidden) = len(stack_types).
     `dropout_prob_theta`: float, Float between (0, 1). Dropout for N-BEATS basis.
     `activation`: str, activation from ['ReLU', 'Softplus', 'Tanh', 'SELU', 'LeakyReLU', 'PReLU', 'Sigmoid'].
+    `drop_redundant_linear`: bool=False, if True, each block MLP starts at the first hidden layer, `Linear(input, mlp_units[0][1])`, instead of an extra `Linear(input, mlp_units[0][0])` with no activation after it. Fewer parameters, same expressiveness, but not compatible with weights trained with the default.
     `shared_weights`: bool, If True, all blocks within each stack will share parameters.
     `loss`: PyTorch module, instantiated train loss class from [losses collection](./losses.pytorch.html).
     `valid_loss`: PyTorch module=`loss`, instantiated valid loss class from [losses collection](./losses.pytorch.html).
@@ -403,6 +411,7 @@ class NBEATS(BaseModel):
         mlp_units: list = 3 * [[512, 512]],
         dropout_prob_theta: float = 0.0,
         activation: str = "ReLU",
+        drop_redundant_linear: bool = False,
         shared_weights: bool = False,
         loss=MAE(),
         valid_loss=None,
@@ -487,6 +496,7 @@ class NBEATS(BaseModel):
             dropout_prob_theta=dropout_prob_theta,
             activation=activation,
             shared_weights=shared_weights,
+            drop_redundant_linear=drop_redundant_linear,
             n_harmonics=n_harmonics,
             n_basis=n_basis,
             basis_type=basis,
@@ -506,6 +516,7 @@ class NBEATS(BaseModel):
         n_harmonics,
         n_basis,
         basis_type,
+        drop_redundant_linear=False,
     ):
 
         block_list = []
@@ -556,6 +567,7 @@ class NBEATS(BaseModel):
                         basis=basis,
                         dropout_prob=dropout_prob_theta,
                         activation=activation,
+                        drop_redundant_linear=drop_redundant_linear,
                     )
 
                 # Select type of evaluation and apply it to all layers of block

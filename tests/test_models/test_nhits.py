@@ -6,7 +6,11 @@ from neuralforecast.common._base_auto import MockTrial
 from neuralforecast.common._model_checks import check_model
 from neuralforecast.models.nhits import _IdentityBasis
 
-from .test_helpers import assert_prelu_slopes_are_independent, check_args
+from .test_helpers import (
+    assert_drop_redundant_linear,
+    assert_prelu_slopes_are_independent,
+    check_args,
+)
 
 
 def test_nhits_model(suppress_warnings):
@@ -70,3 +74,7 @@ def test_identity_basis_cubic_interpolates_one_row(monkeypatch):
     assert forecast.shape == (batch_size, h, 1)
     torch.testing.assert_close(forecast[:, :, 0], expected)
     torch.testing.assert_close(backcast, theta[:, :backcast_size])
+
+
+def test_nhits_drop_redundant_linear(tmp_path):
+    assert_drop_redundant_linear(NHITS, tmp_path)
