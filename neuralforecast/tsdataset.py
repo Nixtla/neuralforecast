@@ -129,14 +129,16 @@ class BaseTimeSeriesDataset(Dataset):
     ) -> torch.Tensor:
         if isinstance(x, np.ndarray):
             x = torch.from_numpy(x)
-        return x.to(dtype, copy=False).clone()
+        return x.to(dtype, copy=True)
 
     @staticmethod
     def _ensure_available_mask(data: np.ndarray, temporal_cols):
         if "available_mask" not in temporal_cols:
-            available_mask = np.ones((len(data), 1), dtype=np.float32)
+            masked = np.empty((len(data), data.shape[1] + 1), dtype=np.float32)
+            masked[:, :-1] = data
+            masked[:, -1] = 1
             temporal_cols = temporal_cols.append(pd.Index(["available_mask"]))
-            data = np.append(data, available_mask, axis=1)
+            data = masked
         return data, temporal_cols
 
     @staticmethod
@@ -426,7 +428,6 @@ class TimeSeriesDataset(BaseTimeSeriesDataset):
             [target_col]
             + [c for c in df.columns if c not in (id_col, time_col, target_col)]
         )
-        temporal = data.astype(np.float32, copy=False)
         indices = ids
         if isinstance(df, pd.DataFrame):
             dates = pd.Index(times, name=time_col)
