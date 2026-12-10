@@ -88,6 +88,7 @@ class NHITSBlock(nn.Module):
         pooling_mode: str,
         dropout_prob: float,
         activation: str,
+        drop_redundant_linear: bool = False,
     ):
         super().__init__()
 
@@ -114,9 +115,15 @@ class NHITSBlock(nn.Module):
         )
 
         # Block MLPs
-        hidden_layers = [
-            nn.Linear(in_features=input_size, out_features=mlp_units[0][0])
-        ]
+        if drop_redundant_linear:
+            # The legacy input Linear feeds the first hidden Linear with no
+            # activation in between, so it collapses into it.
+            mlp_units = [[input_size, mlp_units[0][1]], *mlp_units[1:]]
+            hidden_layers = []
+        else:
+            hidden_layers = [
+                nn.Linear(in_features=input_size, out_features=mlp_units[0][0])
+            ]
         for layer in mlp_units:
             hidden_layers.append(nn.Linear(in_features=layer[0], out_features=layer[1]))
             hidden_layers.append(getattr(nn, activation)())
@@ -204,6 +211,7 @@ class NHITS(BaseModel):
         interpolation_mode (str): interpolation basis from ['linear', 'nearest', 'cubic'].
         dropout_prob_theta (float): Float between (0, 1). Dropout for NHITS basis.
         activation (str): activation from ['ReLU', 'Softplus', 'Tanh', 'SELU', 'LeakyReLU', 'PReLU', 'Sigmoid'].
+        drop_redundant_linear (bool): if True, each block MLP starts at the first hidden layer, `Linear(input, mlp_units[0][1])`, instead of an extra `Linear(input, mlp_units[0][0])` with no activation after it. Fewer parameters, same expressiveness, but not compatible with weights trained with the default. Default False.
         learning_rate (float): Learning rate between (0, 1).
         num_lr_decays (int): Number of learning rate decays, evenly distributed across max_steps.
         early_stop_patience_steps (int): Number of validation iterations before early stopping.
@@ -261,6 +269,7 @@ class NHITS(BaseModel):
         interpolation_mode: str = "linear",
         dropout_prob_theta=0.0,
         activation="ReLU",
+        drop_redundant_linear: bool = False,
         loss=MAE(),
         valid_loss=None,
         max_steps: int = 1000,
@@ -342,6 +351,7 @@ class NHITS(BaseModel):
             interpolation_mode=interpolation_mode,
             dropout_prob_theta=dropout_prob_theta,
             activation=activation,
+            drop_redundant_linear=drop_redundant_linear,
         )
         self.blocks = torch.nn.ModuleList(blocks)
 
@@ -361,6 +371,7 @@ class NHITS(BaseModel):
         futr_input_size,
         hist_input_size,
         stat_input_size,
+        drop_redundant_linear=False,
     ):
 
         block_list = []
@@ -394,6 +405,7 @@ class NHITS(BaseModel):
                     basis=basis,
                     dropout_prob=dropout_prob_theta,
                     activation=activation,
+                    drop_redundant_linear=drop_redundant_linear,
                 )
 
                 # Select type of evaluation and apply it to all layers of block

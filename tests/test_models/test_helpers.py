@@ -56,3 +56,46 @@ def assert_prelu_slopes_are_independent(layers):
     slopes = [m.weight for m in layers if isinstance(m, nn.PReLU)]
     assert len(slopes) > 1
     assert len({w.grad.item() for w in slopes}) == len(slopes)
+
+
+def assert_drop_redundant_linear(model_cls, tmp_path):
+    """`drop_redundant_linear` is opt-in and old checkpoints still load as before."""
+    kwargs = dict(h=4, input_size=8, mlp_units=[[16, 8], [8, 8]], max_steps=1)
+    legacy = model_cls(**kwargs)
+    model = model_cls(**kwargs, drop_redundant_linear=True)
+
+    removed = 0
+    for old_block, new_block in zip(legacy.blocks, model.blocks):
+        old, new = old_block.layers, new_block.layers
+        # default keeps two Linears back to back
+        assert isinstance(old[0], nn.Linear) and isinstance(old[1], nn.Linear)
+        assert isinstance(new[0], nn.Linear) and not isinstance(new[1], nn.Linear)
+        assert (new[0].in_features, new[0].out_features) == (old[0].in_features, 8)
+        assert len(new) == len(old) - 1
+        n_in = old[0].in_features
+        removed += (n_in * 16 + 16) + (16 * 8 + 8) - (n_in * 8 + 8)
+    n_legacy = sum(p.numel() for p in legacy.parameters())
+    n_new = sum(p.numel() for p in model.parameters())
+    assert n_legacy - n_new == removed
+
+    batch = dict(
+        insample_y=torch.randn(3, 8, 1),
+        insample_mask=torch.ones(3, 8, 1),
+        futr_exog=None,
+        hist_exog=None,
+        stat_exog=None,
+    )
+    # A checkpoint saved before the flag existed has no entry for it.
+    del legacy.hparams["drop_redundant_linear"]
+    legacy.save(tmp_path / "old.ckpt")
+    loaded = model_cls.load(tmp_path / "old.ckpt")
+    assert loaded.hparams["drop_redundant_linear"] is False
+    torch.testing.assert_close(loaded.state_dict(), legacy.state_dict())
+    legacy.eval()
+    loaded.eval()
+    with torch.no_grad():
+        torch.testing.assert_close(loaded(batch), legacy(batch))
+
+    model.save(tmp_path / "new.ckpt")
+    loaded = model_cls.load(tmp_path / "new.ckpt")
+    torch.testing.assert_close(loaded.state_dict(), model.state_dict())
