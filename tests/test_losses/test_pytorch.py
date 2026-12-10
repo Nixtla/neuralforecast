@@ -176,6 +176,26 @@ def test_NBMM_mean_has_no_floor(weighted):
     assert loss.get_distribution(distr_args).mean.flatten()[0].item() < 1e-6
 
 
+# Unit tests to check DistributionLoss("NegativeBinomial") anchors its mean on loc and scale
+@pytest.mark.parametrize("scale", [1.0, 5.0])
+@pytest.mark.parametrize("loc", [20.0, 0.0, -5.0])
+@pytest.mark.parametrize("raw_mu", [-10.0, 0.0, 3.0])
+def test_negative_binomial_mean_anchored_on_loc_and_scale(raw_mu, loc, scale):
+    loss = DistributionLoss("NegativeBinomial")
+    out = (torch.full((1, 3, 1), raw_mu), torch.full((1, 3, 1), 0.5))
+    distr_args = loss.scale_decouple(
+        out, loc=torch.full((1, 3, 1), loc), scale=torch.full((1, 3, 1), scale)
+    )
+    distr = loss.get_distribution(distr_args)
+
+    softplus = torch.nn.functional.softplus
+    expected_mean = softplus(torch.tensor(raw_mu * scale + loc)).item()
+    # abs covers the 1e-8 terms added to mu and probs for tiny means
+    assert distr.mean.flatten()[0].item() == pytest.approx(
+        expected_mean, rel=1e-4, abs=1e-6
+    )
+
+
 # Unit tests to check the mixture losses sample from the mixture
 def _mixture_distr_args(loss_cls, weighted, B=4, h=6, seed=0):
     torch.manual_seed(seed)
