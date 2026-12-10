@@ -1070,8 +1070,9 @@ def sample_from_quantiles(
     quantile_positions_t = torch.as_tensor(
         quantile_positions[sort_idx], dtype=torch.float64
     )
+    quantile_values = np.asarray(quantile_values)
     quantile_values_t = torch.as_tensor(
-        np.asarray(quantile_values)[..., sort_idx], dtype=torch.float64
+        quantile_values[..., sort_idx], dtype=torch.float64
     )
 
     sampler = {
@@ -1089,8 +1090,10 @@ def sample_from_quantiles(
 
     if isinstance(samples, torch.Tensor):
         if samples.dtype == torch.bfloat16:
-            return samples.float().numpy()
-        return samples.numpy()
+            samples = samples.float()
+        samples = samples.numpy()
+    if quantile_values.dtype == np.float32:
+        samples = samples.astype(np.float32, copy=False)
     return samples
 
 
