@@ -132,6 +132,34 @@ def test_hint_fit_predict():
             np.testing.assert_allclose(children_sum, parent_value, rtol=1e-6)
 
 
+
+@pytest.mark.parametrize(
+    "predict_kwargs, expected_cols",
+    [
+        ({"level": [80]}, ["HINT", "HINT-lo-80", "HINT-hi-80"]),
+        ({"quantiles": [0.1, 0.9]}, ["HINT", "HINT_ql0.1", "HINT_ql0.9"]),
+    ],
+)
+def test_hint_predict_level_and_quantiles(predict_kwargs, expected_cols):
+    # https://github.com/Nixtla/neuralforecast/issues/1810
+    Y_df, S, quantiles = setup_synthetic_data()
+    nhits = NHITS(
+        h=4,
+        input_size=4,
+        loss=GMM(n_components=2, quantiles=quantiles, num_samples=len(quantiles)),
+        max_steps=5,
+        scaler_type="robust",
+    )
+    nf = NeuralForecast(
+        models=[HINT(h=4, model=nhits, S=S, reconciliation="BottomUp")], freq="Q"
+    )
+    nf.fit(df=Y_df)
+    forecasts = nf.predict(**predict_kwargs)
+
+    assert list(forecasts.columns[2:]) == expected_cols
+    lo, hi = forecasts[expected_cols[1]], forecasts[expected_cols[2]]
+    assert (lo <= hi).all()
+
 def _make_auto_hint(S, quantiles, config=None):
     if config is None:
         config = {

@@ -260,11 +260,16 @@ class HINT:
         # ordered), after the default [mean, quantiles] output
         quantiles_old = self.model.loss.quantiles
         names_old = self.model.loss.output_names
-        data_module_kwargs.setdefault("quantiles", self.sample_quantiles.tolist())
+        # Requested quantiles only select the outputs; sampling always uses
+        # the full sample grid.
+        quantiles = data_module_kwargs.pop("quantiles", None)
+        if quantiles is None:
+            quantiles = quantiles_old
         samples = self.model.predict(
             dataset=dataset,
             step_size=step_size,
             random_seed=random_seed,
+            quantiles=self.sample_quantiles.tolist(),
             **data_module_kwargs,
         )
         samples = samples[:, 1:]  # Eliminate mean from quantiles
@@ -285,9 +290,9 @@ class HINT:
         sample_mean = np.mean(samples, axis=-1, keepdims=True)
         sample_mean = sample_mean.reshape(-1, 1)
 
-        forecasts = np.quantile(samples, self.model.loss.quantiles, axis=-1)
+        forecasts = np.quantile(samples, quantiles, axis=-1)
         forecasts = forecasts.transpose(1, 2, 3, 0)  # [...,samples]
-        forecasts = forecasts.reshape(-1, len(self.model.loss.quantiles))
+        forecasts = forecasts.reshape(-1, len(quantiles))
 
         forecasts = np.concatenate([sample_mean, forecasts], axis=-1)
         return forecasts
