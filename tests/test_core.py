@@ -1948,6 +1948,133 @@ def test_val_df_predict_insample(backend, ragged):
     assert len(cv) == expected.unique_id.nunique() * 12
 
 
+def _exog_panel(id_kind, n=30):
+    # each series has its own level and its own exogenous value
+    names = ["c", "a", "b"]
+    ids = [3, 1, 2] if id_kind == "int" else names
+    df = pd.DataFrame(
+        {
+            "unique_id": np.repeat(ids, n),
+            "ds": np.tile(np.arange(n), 3),
+            "y": np.repeat([0.0, 10.0, 20.0], n) + np.tile(np.arange(n), 3) / n,
+            "x": np.repeat([0.0, 100.0, 200.0], n),
+        }
+    )
+    if id_kind == "pandas_categorical":
+        # the category order is not the lexical order
+        df["unique_id"] = pd.Categorical(df["unique_id"], categories=names)
+    return df
+
+
+def _with_ids(df, kind):
+    df = df.copy()
+    if kind == "str":
+        df["unique_id"] = df["unique_id"].astype(str)
+    elif kind == "lexical_categorical":
+        df["unique_id"] = df["unique_id"].astype(str).astype("category")
+    return df.sample(frac=1, random_state=0)
+
+
+_ID_KINDS = [
+    ("str", "str"),
+    ("int", "int"),
+    ("str", "lexical_categorical"),
+    ("pandas_categorical", "pandas_categorical"),
+    ("pandas_categorical", "str"),
+    ("pandas_categorical", "lexical_categorical"),
+]
+
+
+def _exog_mlp(**kwargs):
+    return MLP(
+        h=2,
+        input_size=4,
+        futr_exog_list=["x"],
+        max_steps=1,
+        accelerator="cpu",
+        enable_progress_bar=False,
+        logger=False,
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize("df_kind, futr_kind", _ID_KINDS)
+def test_futr_df_rows_follow_the_series_in_df(df_kind, futr_kind):
+    df = _exog_panel(df_kind)
+    nf = NeuralForecast(models=[_exog_mlp()], freq=1)
+    nf.fit(df)
+    expected = nf.make_future_dataframe()
+    x_by_id = df.groupby("unique_id", observed=True)["x"].first()
+    expected["x"] = expected["unique_id"].map(x_by_id).astype(float)
+    futr_df = _with_ids(expected, futr_kind)
+
+    expected_fcst = nf.predict(futr_df=expected)
+    fcst = nf.predict(futr_df=futr_df)
+    pd.testing.assert_frame_equal(fcst, expected_fcst)
+    # with a new df the series come from that df
+    fcst = nf.predict(df=df, futr_df=futr_df)
+    pd.testing.assert_frame_equal(fcst, expected_fcst)
+
+
+@pytest.mark.parametrize("futr_kind", ["str", "lexical_categorical"])
+def test_simulate_futr_df_rows_follow_the_series_in_df(futr_kind):
+    df = _exog_panel("pandas_categorical")
+    nf = NeuralForecast(models=[_exog_mlp(loss=DistributionLoss("Normal"))], freq=1)
+    nf.fit(df)
+    expected = nf.make_future_dataframe()
+    x_by_id = df.groupby("unique_id", observed=True)["x"].first()
+    expected["x"] = expected["unique_id"].map(x_by_id).astype(float)
+
+    expected_paths = nf.simulate(futr_df=expected, n_paths=3, seed=0)
+    paths = nf.simulate(futr_df=_with_ids(expected, futr_kind), n_paths=3, seed=0)
+    pd.testing.assert_frame_equal(paths, expected_paths)
+
+
+@pytest.mark.parametrize(
+    "df_kind, val_kind", _ID_KINDS + [("polars_categorical", "polars_str")]
+)
+def test_val_df_rows_follow_the_series_in_df(df_kind, val_kind):
+    full = _exog_panel(df_kind)
+    train = full.groupby("unique_id", observed=True).head(24)
+    val = _with_ids(full.groupby("unique_id", observed=True).tail(6), val_kind)
+    if df_kind == "polars_categorical":
+        full, train = (
+            polars.from_pandas(d).with_columns(
+                polars.col("unique_id").cast(polars.Categorical)
+            )
+            for d in (full, train)
+        )
+        val = polars.from_pandas(val)
+    nf = NeuralForecast(models=[_exog_mlp()], freq=1)
+    nf.fit(train, val_df=val)
+
+    expected, uids, last_dates, ds = TimeSeriesDataset.from_df(full)
+    torch.testing.assert_close(nf.dataset.temporal, expected.temporal)
+    np.testing.assert_array_equal(nf.ds, ds)
+    np.testing.assert_array_equal(nf.last_dates, last_dates)
+
+
+@pytest.mark.parametrize(
+    "replace, message",
+    [
+        ({"b": "d"}, r"Missing rows for the series: \['b'\]"),
+        ({"b": "a"}, r"Missing rows for the series: \['b'\]"),
+        ({}, r"Found rows for unknown series: \['d'\]"),
+    ],
+    ids=["renamed", "dropped", "extra"],
+)
+def test_val_df_must_have_the_series_of_df(replace, message):
+    full = _exog_panel("str")
+    train = full.groupby("unique_id").head(24)
+    val = full.groupby("unique_id").tail(6)
+    val = val.assign(unique_id=val["unique_id"].replace(replace))
+    if not replace:
+        val = pd.concat([val, val[val["unique_id"] == "a"].assign(unique_id="d")])
+    nf = NeuralForecast(models=[_exog_mlp()], freq=1)
+    with pytest.raises(ValueError, match=message):
+        nf.fit(train, val_df=val)
+
+
 # drop_last_loader only drops training batches: with fewer series than
 # valid_batch_size, validation must still run
 @pytest.mark.parametrize("model_cls, kwargs", [(MLP, {}), (TSMixer, {"n_series": 3})])
