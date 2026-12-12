@@ -6,6 +6,7 @@ import pytest
 
 from neuralforecast.losses.pytorch import (
     MAE,
+    Accuracy,
     MAPE,
     MASE,
     MQLoss,
@@ -681,6 +682,18 @@ def test_scrps_norm_ignores_masked_points():
     # sCRPS on only the unmasked steps pins both the mask and the denominator
     unmasked = loss(y=y[:, :2], y_hat=y_hat[:, :2], y_insample=None)
     torch.testing.assert_close(base, unmasked)
+
+
+def test_Accuracy_ignores_masked_steps():
+    y = torch.Tensor([[1, 2, 3, 4], [1, 2, 3, 4]]).unsqueeze(-1)
+    y_hat = torch.Tensor([[1, 2, 0, 0], [1, 0, 0, 0]]).unsqueeze(-1)
+    mask = torch.Tensor([[1, 1, 0, 0], [1, 0, 0, 0]]).unsqueeze(-1)
+
+    accuracy = Accuracy()
+    # Every unmasked step is predicted correctly
+    assert accuracy(y=y, y_hat=y_hat, y_insample=None, mask=mask) == 1.0
+    # Without a mask every step counts: 3 hits out of 8
+    assert accuracy(y=y, y_hat=y_hat, y_insample=None) == 3 / 8
 
 
 # The distribution mean is only needed at prediction, so the training loss must
