@@ -134,6 +134,9 @@ To run the tests:
 uv run pytest
 ```
 
+The test configuration disables Ray's uv runner integration so workers reuse
+the already-synced environment instead of invoking `uv run` again.
+
 #### Submitting your changes
 
 After making your changes and testing them:
