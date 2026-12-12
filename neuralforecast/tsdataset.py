@@ -784,6 +784,61 @@ class TimeSeriesDataModule(pl.LightningDataModule):
         return loader
 
 
+class _FullPanelLoader(TimeSeriesLoader):
+    """Collate a fixed panel once per training loader, on the current rank."""
+
+    def __init__(self, dataset, device, **kwargs):
+        super().__init__(dataset, **kwargs)
+        self._device = device
+        self._panel = None
+
+    def __iter__(self):
+        # Keep DataLoader's per-epoch seeding, including on cache hits.
+        batches = super().__iter__()
+        if self._panel is None:
+            self._panel = {
+                key: value.to(self._device) if torch.is_tensor(value) else value
+                for key, value in next(batches).items()
+            }
+        # Callbacks may transform a batch in place. Keep the cached inputs intact.
+        yield {
+            key: value.clone() if torch.is_tensor(value) else value
+            for key, value in self._panel.items()
+        }
+
+
+class _MultivariateTimeSeriesDataModule(TimeSeriesDataModule):
+    def train_dataloader(self):
+        # Only a deterministic, complete, in-memory panel repeats every step.
+        # Keep custom datasets, samplers and worker settings on the normal path.
+        if (
+            type(self.dataset) is not TimeSeriesDataset
+            or self.shuffle_train
+            or self.dataloaders_kwargs
+            or not 0 < len(self.dataset) <= self.batch_size
+            or (self.drop_last and self.batch_size != len(self.dataset))
+        ):
+            return super().train_dataloader()
+        return _FullPanelLoader(
+            self.dataset,
+            device=self.trainer.strategy.root_device,
+            batch_size=self.batch_size,
+            drop_last=self.drop_last,
+        )
+
+    def _release_panel(self):
+        # Lightning can retain the loader through a reference cycle after fit.
+        loader = self.trainer.train_dataloader
+        if isinstance(loader, _FullPanelLoader):
+            loader._panel = None
+
+    def teardown(self, stage):
+        self._release_panel()
+
+    def on_exception(self, exception):
+        self._release_panel()
+
+
 class _DistributedTimeSeriesDataModule(TimeSeriesDataModule):
     def __init__(
         self,

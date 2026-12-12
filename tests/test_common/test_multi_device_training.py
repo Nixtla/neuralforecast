@@ -4,15 +4,19 @@ Multivariate models need all series in every batch, so we shard the
 time-windows across devices instead of the series.
 """
 import types
+import weakref
 
 import numpy as np
 import pandas as pd
 import pytest
+import pytorch_lightning as pl
 import torch
+from torch.utils.data import RandomSampler, SequentialSampler
 
 from neuralforecast import NeuralForecast
 from neuralforecast.losses.pytorch import MAE
 from neuralforecast.models import NHITS, SOFTS, MLPMultivariate, TSMixer
+from neuralforecast.tsdataset import TimeSeriesDataset
 
 MULTIVARIATE_MODELS = [TSMixer, MLPMultivariate, SOFTS]
 
@@ -76,6 +80,97 @@ def _make_df(n_series=4, length=60):
         ],
         ignore_index=True,
     )
+
+
+@pytest.mark.parametrize("model_cls", [NHITS, TSMixer, MLPMultivariate])
+@pytest.mark.parametrize("shuffle", [None, True, False])
+def test_fit_series_order(model_cls, shuffle, tmp_path):
+    orders, samplers = [], []
+
+    class RecordOrder(pl.Callback):
+        def on_train_start(self, trainer, pl_module):
+            samplers.append(trainer.train_dataloader.sampler)
+
+        def on_train_batch_start(self, trainer, pl_module, batch, batch_idx):
+            orders.append(batch["temporal"][:, batch["y_idx"], -1].clone())
+
+    df = _make_df(n_series=3, length=12)
+    kwargs = {} if shuffle is None else {"dataloader_kwargs": {"shuffle": shuffle}}
+    model = model_cls(
+        **_model_kwargs(model_cls, max_steps=3),
+        batch_size=3,
+        accelerator="cpu",
+        devices=1,
+        callbacks=[RecordOrder()],
+        logger=False,
+        enable_progress_bar=False,
+        enable_model_summary=False,
+        default_root_dir=tmp_path,
+        **kwargs,
+    )
+    nf = NeuralForecast(models=[model], freq="15min")
+    nf.fit(df)
+
+    expected_shuffle = not model.MULTIVARIATE if shuffle is None else shuffle
+    sampler_cls = RandomSampler if expected_shuffle else SequentialSampler
+    assert len(samplers) == 1
+    assert isinstance(samplers[0], sampler_cls)
+    if not expected_shuffle:
+        expected = torch.tensor(df.groupby("unique_id")["y"].last().to_numpy())
+        assert len(orders) == 3
+        for order in orders:
+            torch.testing.assert_close(order, expected.float())
+
+
+def test_multivariate_panel_is_built_once_per_fit(monkeypatch, tmp_path):
+    reads = []
+    getitem = TimeSeriesDataset.__getitem__
+
+    def record_read(dataset, index):
+        reads.append(index)
+        return getitem(dataset, index)
+
+    monkeypatch.setattr(TimeSeriesDataset, "__getitem__", record_read)
+    panels = []
+    cached = []
+
+    class InspectPanel(pl.Callback):
+        def on_train_batch_start(self, trainer, pl_module, batch, batch_idx):
+            panels.append(batch["temporal"].clone())
+            if trainer.global_step == 0:
+                panel = trainer.train_dataloader._panel
+                cached.extend(weakref.ref(panel[key]) for key in ("temporal", "static"))
+            # A training callback may transform the current batch in place.
+            batch["temporal"][:, batch["y_idx"]] += 1
+            torch.testing.assert_close(batch["static"].flatten(), torch.arange(3).float())
+            batch["static"].zero_()
+
+    model = MLPMultivariate(
+        **_model_kwargs(MLPMultivariate, max_steps=3),
+        batch_size=3,
+        accelerator="cpu",
+        devices=1,
+        callbacks=[InspectPanel()],
+        logger=False,
+        enable_progress_bar=False,
+        enable_model_summary=False,
+        default_root_dir=tmp_path,
+    )
+    nf = NeuralForecast(models=[model], freq="15min")
+    df = _make_df(n_series=3, length=12).iloc[1:]
+    static = pd.DataFrame({"unique_id": df["unique_id"].unique(), "region": range(3)})
+    for offset in (0, 10):
+        reads.clear()
+        panels.clear()
+        frame = df.assign(y=df["y"] + offset)
+        nf.fit(frame, static_df=static)
+        assert cached and all(ref() is None for ref in cached)
+        assert reads == [0, 1, 2]
+        assert len(panels) == 3
+        expected = torch.tensor(frame.groupby("unique_id")["y"].last().to_numpy())
+        torch.testing.assert_close(panels[0][:, 0, -1], expected.float())
+        for panel in panels[1:]:
+            torch.testing.assert_close(panel, panels[0])
 
 
 @pytest.mark.parametrize("model_cls", MULTIVARIATE_MODELS)
