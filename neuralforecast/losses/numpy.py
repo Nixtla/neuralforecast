@@ -28,6 +28,16 @@ def _metric_protections(
     ), f"Wrong weight dimension weights.shape {weights.shape}, y.shape {y.shape}"
 
 
+def _nan_average(
+    x: np.ndarray, weights: np.ndarray, axis: Optional[int]
+) -> Union[float, np.ndarray]:
+    """
+    Weighted average that skips NaN entries of `x` and keeps the shape needed for `axis`
+    """
+    mask = ~np.isnan(x)
+    return np.average(np.where(mask, x, 0.0), weights=weights * mask, axis=axis)
+
+
 def mae(
     y: np.ndarray,
     y_hat: np.ndarray,
@@ -60,9 +70,7 @@ def mae(
 
     delta_y = np.abs(y - y_hat)
     if weights is not None:
-        mae = np.average(
-            delta_y[~np.isnan(delta_y)], weights=weights[~np.isnan(delta_y)], axis=axis
-        )
+        mae = _nan_average(delta_y, weights, axis)
     else:
         mae = np.nanmean(delta_y, axis=axis)
 
@@ -100,9 +108,7 @@ def mse(
 
     delta_y = np.square(y - y_hat)
     if weights is not None:
-        mse = np.average(
-            delta_y[~np.isnan(delta_y)], weights=weights[~np.isnan(delta_y)], axis=axis
-        )
+        mse = _nan_average(delta_y, weights, axis)
     else:
         mse = np.nanmean(delta_y, axis=axis)
 
@@ -356,9 +362,7 @@ def quantile_loss(
     loss = np.maximum(q * delta_y, (q - 1) * delta_y)
 
     if weights is not None:
-        quantile_loss = np.average(
-            loss[~np.isnan(loss)], weights=weights[~np.isnan(loss)], axis=axis
-        )
+        quantile_loss = _nan_average(loss, weights, axis)
     else:
         quantile_loss = np.nanmean(loss, axis=axis)
 
