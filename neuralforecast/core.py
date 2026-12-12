@@ -2159,10 +2159,10 @@ class NeuralForecast:
 
         try:
             import captum
-        except ImportError:
+        except ImportError as e:
             raise ImportError(
-                "Captum is not installed. Please install it with `pip install captum`."
-            )
+                'Captum is not installed. Please install it with `pip install "neuralforecast[explain]"`.'
+            ) from e
         if not hasattr(captum.attr, explainer):
             raise ValueError(f"Explainer {explainer} is not available in captum.")
         if explainer not in ALL_EXPLAINERS:

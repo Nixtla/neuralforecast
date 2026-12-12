@@ -2864,6 +2864,15 @@ def explain_validation_nf():
     )
 
 
+def test_explain_missing_captum_mentions_explain_extra(
+    monkeypatch, explain_validation_nf
+):
+    monkeypatch.setitem(sys.modules, "captum", None)
+
+    with pytest.raises(ImportError, match=r"neuralforecast\[explain\]"):
+        explain_validation_nf.explain(verbose=False)
+
+
 @pytest.mark.parametrize("explainer", [e.value for e in ExplainerEnum])
 def test_explain_accepts_supported_explainers(explainer, explain_validation_nf):
     with pytest.raises(ValueError, match="No models support explanations"):
