@@ -61,6 +61,41 @@ def _weighted_mean(losses, weights):
 class _BaseLoss(_SerializableLoss, torch.nn.Module):
     """Base for every neuralforecast loss: an nn.Module that records its init kwargs."""
 
+    def _store_init_quantiles(self):
+        """Remember the quantiles and output names set by the constructor."""
+        self._init_quantiles = self.quantiles.detach().clone()
+        self._init_output_names = list(self.output_names)
+
+    def _update_distribution_quantile(self, q: Optional[List[float]] = None):
+        """Use the quantiles ``q`` for prediction, or the constructor's if ``None``.
+
+        Shared by the distribution losses (`DistributionLoss`, `PMM`, `GMM` and
+        `NBMM`), which call `_store_init_quantiles` in their constructor.
+        """
+        if "_init_quantiles" not in self.__dict__:
+            # Losses unpickled from older checkpoints skip the constructor.
+            self._store_init_quantiles()
+        if q is not None:
+            self.quantiles = nn.Parameter(
+                torch.tensor(q, dtype=torch.float32), requires_grad=False
+            )
+            self.output_names = (
+                [""]
+                + [f"_ql{q_i}" for q_i in q]
+                + self.return_params * self.param_names
+            )
+        elif not self._has_init_quantiles():
+            self.quantiles = nn.Parameter(
+                self._init_quantiles.clone(), requires_grad=False
+            )
+            self.output_names = list(self._init_output_names)
+
+    def _has_init_quantiles(self):
+        # Checkpoints from older versions keep the median first, so compare the
+        # quantiles as a set to keep their column order when nothing changed.
+        current = self.quantiles.detach().cpu().sort().values
+        return torch.equal(current, self._init_quantiles.cpu().sort().values)
+
 
 class BasePointLoss(_BaseLoss):
     """Base class for point loss functions.
@@ -2033,7 +2068,7 @@ class DistributionLoss(_BaseLoss):
 
         self.outputsize_multiplier = len(self.param_names)
         self.is_distribution_output = True
-        self.has_predicted = False
+        self._store_init_quantiles()
 
     def _domain_map(self, input: torch.Tensor):
         """
@@ -2056,7 +2091,6 @@ class DistributionLoss(_BaseLoss):
             Distribution: AffineTransformed distribution.
         """
         distr = self._base_distribution(*distr_args, **distribution_kwargs)
-        self.distr_mean = distr.mean.detach()
 
         if self.distribution in ("Poisson", "NegativeBinomial"):
             distr.support = constraints.nonnegative
@@ -2079,6 +2113,7 @@ class DistributionLoss(_BaseLoss):
 
         # Instantiate Scaled Decoupled Distribution
         distr = self.get_distribution(distr_args=distr_args, **self.distribution_kwargs)
+        self.distr_mean = distr.mean.detach()
         samples = distr.sample(sample_shape=(num_samples,))
         samples = samples.permute(
             1, 2, 3, 0
@@ -2094,21 +2129,7 @@ class DistributionLoss(_BaseLoss):
         return samples, sample_mean, quants
 
     def update_quantile(self, q: Optional[List[float]] = None):
-        if q is not None:
-            self.quantiles = nn.Parameter(
-                torch.tensor(q, dtype=torch.float32), requires_grad=False
-            )
-            self.output_names = (
-                [""]
-                + [f"_ql{q_i}" for q_i in q]
-                + self.return_params * self.param_names
-            )
-            self.has_predicted = True
-        elif q is None and self.has_predicted:
-            self.quantiles = nn.Parameter(
-                torch.tensor([0.5], dtype=torch.float32), requires_grad=False
-            )
-            self.output_names = ["", "-median"] + self.return_params * self.param_names
+        self._update_distribution_quantile(q)
 
     def _compute_weights(self, y, mask):
         """
@@ -2256,7 +2277,7 @@ class PMM(_BaseLoss):
         self.n_components = n_components
         self.outputsize_multiplier = self.n_outputs * n_components
         self.is_distribution_output = True
-        self.has_predicted = False
+        self._store_init_quantiles()
 
     def domain_map(self, output: torch.Tensor):
         output = output.reshape(
@@ -2320,8 +2341,6 @@ class PMM(_BaseLoss):
             mixture_distribution=mix, component_distribution=components
         )
 
-        self.distr_mean = distr.mean.detach()
-
         return distr
 
     def sample(self, distr_args: torch.Tensor, num_samples: Optional[int] = None):
@@ -2352,25 +2371,12 @@ class PMM(_BaseLoss):
         quantiles_device = self.quantiles.to(distr_args[0].device)
         quants = torch.quantile(input=samples, q=quantiles_device, dim=-1)
         quants = quants.permute(1, 2, 3, 0)  # [Q, B, H, N] -> [B, H, N, Q]
+        self.distr_mean = distr.mean.detach()
 
         return samples, sample_mean, quants
 
     def update_quantile(self, q: Optional[List[float]] = None):
-        if q is not None:
-            self.quantiles = nn.Parameter(
-                torch.tensor(q, dtype=torch.float32), requires_grad=False
-            )
-            self.output_names = (
-                [""]
-                + [f"_ql{q_i}" for q_i in q]
-                + self.return_params * self.param_names
-            )
-            self.has_predicted = True
-        elif q is None and self.has_predicted:
-            self.quantiles = nn.Parameter(
-                torch.tensor([0.5], dtype=torch.float32), requires_grad=False
-            )
-            self.output_names = ["", "-median"] + self.return_params * self.param_names
+        self._update_distribution_quantile(q)
 
     def __call__(
         self,
@@ -2491,7 +2497,7 @@ class GMM(_BaseLoss):
         self.n_components = n_components
         self.outputsize_multiplier = self.n_outputs * n_components
         self.is_distribution_output = True
-        self.has_predicted = False
+        self._store_init_quantiles()
 
     def domain_map(self, output: torch.Tensor):
         output = output.reshape(
@@ -2555,8 +2561,6 @@ class GMM(_BaseLoss):
             mixture_distribution=mix, component_distribution=components
         )
 
-        self.distr_mean = distr.mean.detach()
-
         return distr
 
     def sample(self, distr_args: torch.Tensor, num_samples: Optional[int] = None):
@@ -2587,25 +2591,12 @@ class GMM(_BaseLoss):
         quantiles_device = self.quantiles.to(distr_args[0].device)
         quants = torch.quantile(input=samples, q=quantiles_device, dim=-1)
         quants = quants.permute(1, 2, 3, 0)  # [Q, B, H, N] -> [B, H, N, Q]
+        self.distr_mean = distr.mean.detach()
 
         return samples, sample_mean, quants
 
     def update_quantile(self, q: Optional[List[float]] = None):
-        if q is not None:
-            self.quantiles = nn.Parameter(
-                torch.tensor(q, dtype=torch.float32), requires_grad=False
-            )
-            self.output_names = (
-                [""]
-                + [f"_ql{q_i}" for q_i in q]
-                + self.return_params * self.param_names
-            )
-            self.has_predicted = True
-        elif q is None and self.has_predicted:
-            self.quantiles = nn.Parameter(
-                torch.tensor([0.5], dtype=torch.float32), requires_grad=False
-            )
-            self.output_names = ["", "-median"] + self.return_params * self.param_names
+        self._update_distribution_quantile(q)
 
     def __call__(
         self,
@@ -2722,7 +2713,7 @@ class NBMM(_BaseLoss):
         self.n_components = n_components
         self.outputsize_multiplier = self.n_outputs * n_components
         self.is_distribution_output = True
-        self.has_predicted = False
+        self._store_init_quantiles()
 
     def domain_map(self, output: torch.Tensor):
         output = output.reshape(
@@ -2796,8 +2787,6 @@ class NBMM(_BaseLoss):
             mixture_distribution=mix, component_distribution=components
         )
 
-        self.distr_mean = distr.mean.detach()
-
         return distr
 
     def sample(self, distr_args: torch.Tensor, num_samples: Optional[int] = None):
@@ -2828,25 +2817,12 @@ class NBMM(_BaseLoss):
         quantiles_device = self.quantiles.to(distr_args[0].device)
         quants = torch.quantile(input=samples, q=quantiles_device, dim=-1)
         quants = quants.permute(1, 2, 3, 0)  # [Q, B, H, N] -> [B, H, N, Q]
+        self.distr_mean = distr.mean.detach()
 
         return samples, sample_mean, quants
 
     def update_quantile(self, q: Optional[List[float]] = None):
-        if q is not None:
-            self.quantiles = nn.Parameter(
-                torch.tensor(q, dtype=torch.float32), requires_grad=False
-            )
-            self.output_names = (
-                [""]
-                + [f"_ql{q_i}" for q_i in q]
-                + self.return_params * self.param_names
-            )
-            self.has_predicted = True
-        elif q is None and self.has_predicted:
-            self.quantiles = nn.Parameter(
-                torch.tensor([0.5], dtype=torch.float32), requires_grad=False
-            )
-            self.output_names = ["", "-median"] + self.return_params * self.param_names
+        self._update_distribution_quantile(q)
 
     def __call__(
         self,

@@ -339,6 +339,19 @@ def _channel_first_dropout(dropout, x):
     return dropout(x.transpose(-1, 1).contiguous()).transpose(-1, 1)
 
 
+def _drop_legacy_buffer(name):
+    """Load-time hook dropping the buffer `name` from older checkpoints.
+
+    Deterministic tables such as positional encodings are no longer saved, so
+    checkpoints that still hold them must load with `strict=True`.
+    """
+
+    def hook(state_dict, prefix, *args):
+        state_dict.pop(prefix + name, None)
+
+    return hook
+
+
 def _squeeze_conv1x1_ffn_weights(state_dict, prefix, *args):
     """Load FFN weights saved when `conv1`/`conv2` were `nn.Conv1d(kernel_size=1)`.
 
@@ -834,7 +847,8 @@ class PositionalEmbedding(nn.Module):
         pe[:, 1::2] = torch.cos(position * div_term)
 
         pe = pe.unsqueeze(0)
-        self.register_buffer("pe", pe)
+        self.register_buffer("pe", pe, persistent=False)
+        self._register_load_state_dict_pre_hook(_drop_legacy_buffer("pe"))
 
     def forward(self, x):
         return self.pe[:, : x.size(1)]

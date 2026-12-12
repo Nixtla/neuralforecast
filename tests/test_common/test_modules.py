@@ -6,6 +6,7 @@ import torch.nn.functional as F
 from neuralforecast.common._modules import (
     FullAttention,
     MLP,
+    PositionalEmbedding,
     RevIN,
     RevINMultivariate,
     TransDecoderLayer,
@@ -306,3 +307,13 @@ def test_trans_encoder_layer_matches_conv1x1_ffn(training):
     torch.manual_seed(1)
     out, _ = layer(inputs)
     torch.testing.assert_close(out, expected)
+
+
+def test_positional_embedding_ignores_legacy_saved_table():
+    embedding = PositionalEmbedding(hidden_size=8, max_len=16)
+    table = embedding.pe.clone()
+    assert "pe" not in embedding.state_dict()
+
+    embedding.load_state_dict({"pe": torch.zeros_like(table)}, strict=True)
+
+    torch.testing.assert_close(embedding.pe, table, rtol=0, atol=0)
