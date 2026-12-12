@@ -5,13 +5,13 @@ import inspect
 import warnings
 from copy import deepcopy
 from dataclasses import dataclass, fields, replace
-from os import cpu_count
 from typing import Any, Optional
 
 import pytorch_lightning as pl
 import torch
 from ray import air, tune
 from ray.tune.integration.pytorch_lightning import TuneReportCallback
+from ray.tune.schedulers import ResourceChangingScheduler
 from ray.tune.search.basic_variant import BasicVariantGenerator
 
 
@@ -28,19 +28,25 @@ class RayOptions:
             forwarded to `tune.TuneConfig`. Use this to enable schedulers other
             than the default FIFO (e.g. ASHA, HyperBand, BOHB).
             See https://docs.ray.io/en/latest/tune/api/schedulers.html.
-        cpus (int, optional): Number of cpus to use during optimization.
-            Defaults to `os.cpu_count()` when unset.
+        cpus (int, optional): Number of cpus to reserve per trial. Defaults to
+            `1` when unset, so Ray runs trials in parallel.
         gpus (float, optional): Number of gpus to reserve per trial. Defaults to
             `1` when GPUs are available (`0` otherwise), so Ray parallelizes
             trials across the available GPUs, one GPU per trial. DDP within a
             single Ray trial is not supported; reserving every GPU per trial and
             training with multiple devices crashes the trial actor.
+        reuse_actors (bool, optional): Forwarded to `tune.TuneConfig`. Defaults
+            to `True`: all trials request the same resources, so Ray can reuse a
+            worker instead of starting a new one for every trial. Defaults to
+            `False` with `ResourceChangingScheduler`, which Ray does not allow
+            with actor reuse.
     """
 
     run_config: Optional[Any] = None
     scheduler: Optional[Any] = None
     cpus: Optional[int] = None
     gpus: Optional[float] = None
+    reuse_actors: Optional[bool] = None
 
 
 @dataclass
@@ -216,7 +222,11 @@ class BaseAuto(pl.LightningModule):
         # Resolve None defaults for ray; optuna doesn't use cpus/gpus.
         if backend == "ray":
             if ray_options.cpus is None:
-                ray_options.cpus = cpu_count()
+                ray_options.cpus = 1
+            if ray_options.reuse_actors is None:
+                ray_options.reuse_actors = not isinstance(
+                    ray_options.scheduler, ResourceChangingScheduler
+                )
             if ray_options.gpus is None:
                 ray_options.gpus = min(1, torch.cuda.device_count())
             elif ray_options.gpus > 1:
@@ -451,6 +461,7 @@ class BaseAuto(pl.LightningModule):
                 scheduler=self.ray_options.scheduler,
                 trial_dirname_creator=trial_dirname_creator,
                 time_budget_s=time_budget,
+                reuse_actors=self.ray_options.reuse_actors,
             ),
             param_space=config,
         )

@@ -174,6 +174,87 @@ def test_ray_gpus_default_is_single_gpu_per_trial(setup_config):
             )
         assert multi.gpus == 2
 
+
+def test_ray_cpus_and_reuse_actors_defaults(setup_config):
+    # One cpu per trial lets Ray run trials in parallel, and reusing actors
+    # avoids starting a new worker (and importing torch again) for every trial.
+    opts = RayOptions(gpus=0)
+    auto = BaseAuto(
+        h=12,
+        loss=MAE(),
+        valid_loss=MSE(),
+        cls_model=MLP,
+        config=setup_config,
+        num_samples=1,
+        ray_options=opts,
+    )
+    assert auto.cpus == 1
+    assert auto.ray_options.reuse_actors is True
+    assert opts.cpus is None and opts.reuse_actors is None
+
+    explicit = BaseAuto(
+        h=12,
+        loss=MAE(),
+        valid_loss=MSE(),
+        cls_model=MLP,
+        config=setup_config,
+        num_samples=1,
+        ray_options=RayOptions(cpus=4, gpus=0, reuse_actors=False),
+    )
+    assert explicit.cpus == 4
+    assert explicit.ray_options.reuse_actors is False
+
+
+def test_optuna_default_ray_options_do_not_warn():
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        BaseAuto(
+            h=12,
+            loss=MAE(),
+            valid_loss=MSE(),
+            cls_model=MLP,
+            config=config_f,
+            search_alg=optuna.samplers.RandomSampler(seed=0),
+            num_samples=1,
+            backend="optuna",
+        )
+    assert not [w for w in caught if "ray_options" in str(w.message)]
+
+
+def test_ray_reuse_actors_reaches_tune_config(setup_module):
+    dataset, _, _ = setup_module
+    with patch.object(tune, "TuneConfig", wraps=tune.TuneConfig) as tune_config:
+        auto = BaseAuto(
+            h=12,
+            loss=MAE(),
+            valid_loss=MSE(),
+            cls_model=MLP,
+            config={"input_size": 12, "max_steps": 1, "val_check_steps": 1},
+            num_samples=1,
+            ray_options=RayOptions(gpus=0, reuse_actors=False),
+        )
+        auto.fit(dataset=dataset)
+    assert tune_config.call_args.kwargs["reuse_actors"] is False
+
+
+def test_ray_resource_changing_scheduler_runs_without_actor_reuse(setup_module):
+    # Ray raises inside tuner.fit() if this scheduler meets reuse_actors=True.
+    from ray.tune.schedulers import ResourceChangingScheduler
+
+    dataset, _, _ = setup_module
+    auto = BaseAuto(
+        h=12,
+        loss=MAE(),
+        valid_loss=MSE(),
+        cls_model=MLP,
+        config={"input_size": 12, "max_steps": 1, "val_check_steps": 1},
+        num_samples=1,
+        ray_options=RayOptions(scheduler=ResourceChangingScheduler(), gpus=0),
+    )
+    assert auto.ray_options.reuse_actors is False
+    auto.fit(dataset=dataset)
+
+
 def test_validation_default(setup_config):
     auto = BaseAuto(
         h=12,
