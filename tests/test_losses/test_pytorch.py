@@ -28,6 +28,8 @@ from neuralforecast.losses.pytorch import (
     weighted_average,
 )
 
+from tests.helpers.mps import args_on_mps, assert_on_mps, requires_mps
+
 
 # Unit tests to check MQLoss' stored quantiles
 # attribute is correctly instantiated
@@ -720,3 +722,35 @@ def test_sample_sets_distribution_mean(loss_name):
     expected = loss.get_distribution(distr_args).mean
     torch.testing.assert_close(loss.distr_mean, expected)
     assert not loss.distr_mean.requires_grad
+
+
+@requires_mps
+@pytest.mark.parametrize("loss_cls", [PMM, NBMM])
+def test_mixture_sample_draws_poisson_on_the_cpu_for_mps(
+    loss_cls, poisson_without_mps_fallback
+):
+    loss = loss_cls(n_components=2)
+    distr_args = args_on_mps(loss)
+
+    samples, sample_mean, quants = loss.sample(distr_args, num_samples=8)
+
+    assert samples.shape == (3, 4, 1, 8)
+    assert_on_mps(samples, sample_mean, quants)
+    assert poisson_without_mps_fallback
+    assert set(poisson_without_mps_fallback) == {"cpu"}
+
+
+@requires_mps
+@pytest.mark.parametrize("distribution", ["Poisson", "NegativeBinomial"])
+def test_distribution_loss_sample_draws_poisson_on_the_cpu_for_mps(
+    distribution, poisson_without_mps_fallback
+):
+    loss = DistributionLoss(distribution, level=[80, 90])
+    distr_args = args_on_mps(loss)
+
+    samples, sample_mean, quants = loss.sample(distr_args, num_samples=8)
+
+    assert samples.shape == (3, 4, 1, 8)
+    assert_on_mps(samples, sample_mean, quants)
+    assert poisson_without_mps_fallback
+    assert set(poisson_without_mps_fallback) == {"cpu"}

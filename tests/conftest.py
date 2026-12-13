@@ -12,6 +12,7 @@ import logging
 import warnings
 
 import pytest
+import torch
 
 from neuralforecast.common.enums import TimeSeriesDatasetEnum
 from neuralforecast.tsdataset import TimeSeriesDataset
@@ -36,6 +37,33 @@ def suppress_warnings():
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         yield
+
+
+@pytest.fixture
+def poisson_without_mps_fallback(monkeypatch):
+    """Make `torch.poisson` fail on MPS, as it does without the fallback.
+
+    This file turns PYTORCH_ENABLE_MPS_FALLBACK on before torch is imported,
+    so a plain test never sees that `aten::poisson` is missing on MPS. The
+    fixture restores the real behaviour for the duration of a test and records
+    the device of every draw.
+    """
+    poisson = torch.poisson
+    devices = []
+
+    def poisson_without_fallback(input, generator=None):
+        devices.append(input.device.type)
+        if input.device.type == "mps":
+            raise NotImplementedError(
+                "The operator 'aten::poisson' is not currently implemented "
+                "for the MPS device."
+            )
+        if generator is None:
+            return poisson(input)
+        return poisson(input, generator=generator)
+
+    monkeypatch.setattr(torch, "poisson", poisson_without_fallback)
+    return devices
 
 
 @pytest.fixture
