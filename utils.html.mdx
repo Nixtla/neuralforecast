@@ -196,6 +196,12 @@ Type | Description
 ---- | -----------
 | Tuple\[pd.DataFrame, List[str]\]: Tuple of (augmented DataFrame, list of feature column names).
 
+**Raises:**
+
+Type | Description
+---- | -----------
+<code>[ValueError](#ValueError)</code>| If `df` already has a column named like one of the calendar features for `freq`.
+
 ### `time_features_from_frequency_str`
 
 ```python

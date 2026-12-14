@@ -74,6 +74,7 @@ LocalFilesTimeSeriesDataset(
     y_idx,
     static=None,
     static_cols=None,
+    series_files=None,
 )
 ```
 
@@ -97,6 +98,7 @@ Name | Type | Description | Default
 `y_idx` | <code>[int](#int)</code> | Index of target variable. | *required*
 `static` | <code>[Optional](#typing.Optional)</code> | Static features array. | <code>None</code>
 `static_cols` | <code>[Optional](#typing.Optional)</code> | Column names for static features. | <code>None</code>
+`series_files` | <code>[Optional](#typing.Optional)</code> | For each series, its files sorted by time. Read from the metadata of the files in `files_ds` when not given. | <code>None</code>
 
 #### `LocalFilesTimeSeriesDataset.from_data_directories`
 
