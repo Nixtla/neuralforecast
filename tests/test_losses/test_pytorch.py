@@ -664,7 +664,8 @@ def test_scrps_without_mask_matches_all_ones_mask(shape):
     assert torch.equal(no_mask, ones_mask)
 
 
-def test_scrps_norm_ignores_masked_points():
+@pytest.mark.parametrize("masked_value", [1e6, float("nan"), float("inf")])
+def test_scrps_norm_ignores_masked_points(masked_value):
     torch.manual_seed(0)
     y = torch.rand(1, 4, 1)
     y_hat = torch.rand(1, 4, 1, 5)
@@ -672,9 +673,9 @@ def test_scrps_norm_ignores_masked_points():
     loss = sCRPS(level=[80, 90])
 
     base = loss(y=y, y_hat=y_hat, y_insample=None, mask=mask)
-    y_big = y.clone()
-    y_big[:, 2:] = 1e6  # masked points must not inflate the normalisation
-    changed = loss(y=y_big, y_hat=y_hat, y_insample=None, mask=mask)
+    y_masked = y.clone()
+    y_masked[:, 2:] = masked_value
+    changed = loss(y=y_masked, y_hat=y_hat, y_insample=None, mask=mask)
 
     assert torch.isclose(base, changed)
 
