@@ -87,7 +87,6 @@ from neuralforecast.utils import (
     _format_level,
     get_prediction_interval_method,
     level_to_quantiles,
-    quantiles_to_level,
     sample_from_quantiles,
     uncross_quantiles,
 )
@@ -2818,29 +2817,15 @@ class NeuralForecast:
             )
         test_size = self.models[0].get_test_size()
 
-        quantiles_ = None
-        level_ = None
-        has_level = False
-        if level is not None:
-            has_level = True
-            if quantiles is not None:
-                raise ValueError("You can't set both level and quantiles.")
-            level_ = sorted(list(set(level)))
-            quantiles_ = level_to_quantiles(level_)
-            if self._cs_df is not None:
-                raise NotImplementedError(
-                    "One or more models has been trained with conformal prediction intervals. They are not supported for insample predictions. Set level=None"
-                )
-
-        if quantiles is not None:
-            if level is not None:
-                raise ValueError("You can't set both level and quantiles.")
-            quantiles_ = sorted(list(set(quantiles)))
-            level_ = quantiles_to_level(quantiles_)
-            if self._cs_df is not None:
-                raise NotImplementedError(
-                    "One or more models has been trained with conformal prediction intervals. They are not supported for insample predictions. Set quantiles=None"
-                )
+        quantiles_, level_ = self._prediction_quantiles(level, quantiles)
+        has_level = level is not None
+        if quantiles_ is not None and self._cs_df is not None:
+            arg = "level" if has_level else "quantiles"
+            raise NotImplementedError(
+                "One or more models has been trained with conformal prediction "
+                "intervals. They are not supported for insample predictions. "
+                f"Set {arg}=None"
+            )
 
         for model in self.models:
             if model.MULTIVARIATE:
@@ -3326,8 +3311,15 @@ class NeuralForecast:
         return None, None
 
     def _model_forecasts(
-        self, model, model_name, quantiles, level, *, n_series,
-        prediction_intervals=None, **predict_kwargs,
+        self,
+        model,
+        model_name,
+        quantiles,
+        level,
+        *,
+        n_series,
+        prediction_intervals=None,
+        **predict_kwargs,
     ):
         has_level = level is not None
         if quantiles is not None and isinstance(model.loss, (IQLoss, HuberIQLoss)):
@@ -3336,9 +3328,11 @@ class NeuralForecast:
                 model.predict(quantiles=[q], **predict_kwargs) for q in quantiles
             ]
             cols = [self._get_column_name(model_name, q, has_level) for q in quantiles]
-            return uncross_quantiles(np.concatenate(forecasts, axis=-1), quantiles), cols
+            forecasts = np.concatenate(forecasts, axis=-1)
+            return uncross_quantiles(forecasts, quantiles), cols
 
-        if quantiles is not None and callable(getattr(model.loss, "update_quantile", None)):
+        update_quantile = getattr(model.loss, "update_quantile", None)
+        if quantiles is not None and callable(update_quantile):
             forecasts = model.predict(quantiles=quantiles, **predict_kwargs)
             cols = [model_name] + [
                 self._get_column_name(model_name, q, has_level) for q in quantiles
@@ -3349,12 +3343,16 @@ class NeuralForecast:
 
         if quantiles is not None and model.loss.outputsize_multiplier == 1:
             if prediction_intervals is None:
+                loss_name = type(model.loss).__name__
                 raise AttributeError(
-                    f"You have trained {model_name} with loss={type(model.loss).__name__}(). \n"
-                    " You then must set `prediction_intervals` during fit to use level or quantiles during predict."
+                    f"You have trained {model_name} with loss={loss_name}(). \n"
+                    " You then must set `prediction_intervals` during fit to use "
+                    "level or quantiles during predict."
                 )
             forecasts = model.predict(quantiles=quantiles, **predict_kwargs)
-            interval_method = get_prediction_interval_method(prediction_intervals.method)
+            interval_method = get_prediction_interval_method(
+                prediction_intervals.method
+            )
             forecasts, cols = interval_method(
                 forecasts,
                 self._cs_df,
