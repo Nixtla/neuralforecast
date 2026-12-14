@@ -117,7 +117,9 @@ Name | Type | Description
 #### `HINT.predict`
 
 ```python
-predict(dataset, step_size=1, random_seed=None, **data_module_kwargs)
+predict(
+    dataset, step_size=1, random_seed=None, quantiles=None, **data_module_kwargs
+)
 ```
 
 HINT.predict
@@ -133,6 +135,7 @@ Name | Type | Description | Default
 `dataset` | <code>[TimeSeriesDataset](#TimeSeriesDataset)</code> | NeuralForecast's `TimeSeriesDataset` see details [here](./tsdataset.html) | *required*
 `step_size` | <code>[int](#int)</code> | steps between sequential predictions, (default 1). | <code>1</code>
 `random_seed` | <code>[int](#int)</code> | random seed for the prediction. | <code>None</code>
+`quantiles` | <code>list of float</code> | Quantiles of the reconciled samples. | <code>None</code>
 `**data_kwarg` | | additional parameters for the dataset module. | *required*
 
 **Returns:**
