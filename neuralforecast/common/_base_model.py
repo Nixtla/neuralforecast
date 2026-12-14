@@ -1060,7 +1060,7 @@ class BaseModel(pl.LightningModule):
                 warnings.warn(
                     "ignoring optimizer_kwargs as the optimizer is not specified"
                 )
-            optimizer = torch.optim.Adam(self.parameters(), lr=self.learning_rate)
+            optimizer = self._default_optimizer()
 
         lr_scheduler = {"frequency": 1, "interval": "step"}
         if self.lr_scheduler:
@@ -1084,6 +1084,26 @@ class BaseModel(pl.LightningModule):
                 optimizer=optimizer, step_size=self.lr_decay_steps, gamma=0.5
             )
         return {"optimizer": optimizer, "lr_scheduler": lr_scheduler}
+
+    def _default_optimizer(self):
+        params = list(self.parameters())
+        trainer = self._trainer
+        # Lightning refuses gradient clipping under mixed precision when the
+        # optimizer unscales gradients itself, as fused Adam does.
+        clips_under_amp = (
+            trainer is not None
+            and bool(trainer.gradient_clip_val)
+            and "mixed" in str(trainer.precision)
+        )
+        # torch only validates `fused=True` at the first step, so check the
+        # parameters here.
+        fusable = all(
+            p.is_floating_point() and p.device.type in ("cpu", "cuda", "mps")
+            for p in params
+        )
+        # One fused kernel for all parameters instead of one per tensor.
+        fused = fusable and not clips_under_amp
+        return torch.optim.Adam(params, lr=self.learning_rate, fused=fused or None)
 
     def get_test_size(self):
         return self.test_size
