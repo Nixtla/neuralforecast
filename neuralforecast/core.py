@@ -1889,9 +1889,8 @@ class NeuralForecast:
         Returns:
             pandas or polars DataFrame: Long-format DataFrame with columns
                 [``unique_id``, ``ds``, ``sample_id``, model_1, model_2, ...].
-                Contains ``n_series * n_paths * H`` rows. String IDs in pandas
-                outputs are categorical, and float32 quantile forecasts produce
-                float32 samples.
+                Contains ``n_series * n_paths * H`` rows. Float32 quantile
+                forecasts produce float32 samples.
         """
         if not self._fitted:
             raise Exception("You must fit the model before simulating.")
@@ -2066,8 +2065,6 @@ class NeuralForecast:
 
         # Each path repeats the same ordered series and time columns.
         if isinstance(fcsts_df, pd.DataFrame):
-            if pd.api.types.is_string_dtype(fcsts_df[self.id_col]):
-                fcsts_df = fcsts_df.astype({self.id_col: "category"})
             tiled = pd.concat([fcsts_df] * n_paths, ignore_index=True)
         else:
             tiled = ufp.vertical_concat([fcsts_df] * n_paths, match_categories=False)

@@ -53,7 +53,7 @@ def test_sample_frame_preserves_keys_and_path_order(backend, monkeypatch):
         result["sample_id"].to_list() == np.repeat(np.arange(3), len(future)).tolist()
     )
     if backend == "pandas":
-        assert isinstance(result["series"].dtype, pd.CategoricalDtype)
+        assert result["series"].dtype == future["series"].dtype
         assert result["MLP"].dtype == np.float32
     else:
         assert result.schema["series"] == future.schema["series"]
