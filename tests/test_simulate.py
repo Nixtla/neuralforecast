@@ -16,6 +16,50 @@ def _get_model_cols(df):
     return [c for c in df.columns if c not in ("unique_id", "ds", "sample_id")]
 
 
+@pytest.mark.parametrize("backend", ["pandas", "polars"])
+def test_sample_frame_preserves_keys_and_path_order(backend, monkeypatch):
+    from neuralforecast import NeuralForecast
+    from neuralforecast.losses.pytorch import MQLoss
+    from neuralforecast.models import MLP
+
+    df = pd.DataFrame(
+        {
+            "series": np.repeat(["alpha", "beta"], 20),
+            "time": np.tile(2**53 + np.arange(20), 2),
+            "y": np.arange(40, dtype=np.float32),
+        }
+    )
+    if backend == "polars":
+        pl = pytest.importorskip("polars")
+        df = pl.from_pandas(df).with_columns(
+            pl.col("series").cast(pl.Enum(["alpha", "beta"]))
+        )
+    nf = NeuralForecast(
+        [MLP(h=3, input_size=6, hidden_size=8, max_steps=1, loss=MQLoss(level=[80]))],
+        freq=1,
+    )
+    nf.fit(df, id_col="series", time_col="time")
+    future = nf.make_future_dataframe()
+    if backend == "polars":
+
+        def fail_conversion(*args, **kwargs):
+            pytest.fail("Polars simulation converted the frame to pandas")
+
+        monkeypatch.setattr(pl.DataFrame, "to_pandas", fail_conversion)
+    result = nf.simulate(n_paths=3, seed=0)
+    for col in ("series", "time"):
+        assert result[col].to_list() == future[col].to_list() * 3
+    assert (
+        result["sample_id"].to_list() == np.repeat(np.arange(3), len(future)).tolist()
+    )
+    if backend == "pandas":
+        assert result["series"].dtype == future["series"].dtype
+        assert result["MLP"].dtype == np.float32
+    else:
+        assert result.schema["series"] == future.schema["series"]
+        assert result.schema["MLP"] == pl.Float32
+
+
 class TestSimulation:
     # ------------------------------------------------------------------
     # Fixtures
@@ -1179,6 +1223,46 @@ class TestSchaakeShuffleSample:
 
 class TestSampleFromQuantiles:
     """Test the shared sample_from_quantiles dispatcher."""
+
+    @pytest.mark.parametrize("method", ["gaussian_copula", "schaake_shuffle"])
+    def test_sample_dtype_follows_quantile_forecasts(self, method, setup_dataset):
+        from neuralforecast.utils import sample_from_quantiles
+
+        values = np.tile([1.0, 2.0, 4.0], (setup_dataset.n_groups, 3, 1))
+        kwargs = dict(
+            quantile_positions=[0.1, 0.5, 0.9],
+            dataset=setup_dataset,
+            n_paths=5,
+            seed=7,
+            method=method,
+        )
+        double = sample_from_quantiles(quantile_values=values, **kwargs)
+        single = sample_from_quantiles(
+            quantile_values=values.astype(np.float32), **kwargs
+        )
+        assert double.dtype == np.float64
+        assert single.dtype == np.float32
+        np.testing.assert_array_equal(single, double.astype(np.float32))
+
+    @pytest.mark.parametrize("method", ["gaussian_copula", "schaake_shuffle"])
+    def test_blocks_of_series_match_one_block(self, method, monkeypatch):
+        import neuralforecast.utils as utils
+
+        rng = np.random.default_rng(0)
+        n_series, H, n_paths = 5, 4, 6
+        values = np.sort(rng.normal(size=(n_series, H, 3)), axis=-1)
+        kwargs = dict(
+            quantile_positions=torch.tensor([0.1, 0.5, 0.9], dtype=torch.float64),
+            quantile_values=torch.as_tensor(values),
+            y_hist=[torch.as_tensor(rng.normal(size=20).cumsum()) for _ in range(5)],
+            n_paths=n_paths,
+            seed=0,
+        )
+        sampler = getattr(utils, f"{method}_sample")
+        one_block = sampler(**kwargs)
+        # Two series per block, so the last block is partial.
+        monkeypatch.setattr(utils, "_SAMPLER_BLOCK_VALUES", 2 * H * n_paths)
+        torch.testing.assert_close(sampler(**kwargs), one_block, rtol=0, atol=0)
 
     def test_invalid_method_raises(self):
         from neuralforecast.utils import sample_from_quantiles
