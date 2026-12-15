@@ -138,3 +138,43 @@ def test_training_does_not_materialize_all_windows(monkeypatch):
     loss = model.training_step(batch, 0)
     assert torch.isfinite(loss)
     assert storage[0] <= n * 2 * (length + h) * 4
+
+
+def test_batch_padding_keeps_training_windows():
+    from neuralforecast.tsdataset import TimeSeriesDataModule, TimeSeriesDataset
+
+    lengths = {"a_short": 10, "b_long": 40}
+    df = pd.concat(
+        pd.DataFrame(
+            {
+                "unique_id": uid,
+                "ds": np.arange(n),
+                "y": np.arange(1.0, n + 1),
+            }
+        )
+        for uid, n in lengths.items()
+    )
+    dataset, *_ = TimeSeriesDataset.from_df(df)
+    loader = TimeSeriesDataModule(
+        dataset, batch_size=1, shuffle_train=False
+    ).train_dataloader()
+    batch = next(iter(loader))  # only the short series
+    assert batch["temporal"].shape[-1] == lengths["a_short"]
+
+    # Reference: the same series padded to the dataset's longest series.
+    full = {k: v for k, v in batch.items() if k != "max_size"}
+    full["temporal"] = torch.nn.functional.pad(
+        batch["temporal"], (dataset.max_size - lengths["a_short"], 0)
+    )
+
+    model = MLP(h=3, input_size=6)
+
+    def train_windows(b):
+        windows, static, static_cols, cond, _, cols = model._create_windows(
+            b, step="train"
+        )
+        idxs = torch.arange(len(cond))
+        sampled = model._sample_windows(windows, static, static_cols, cols, idxs, cond)
+        return sampled["temporal"]
+
+    torch.testing.assert_close(train_windows(batch), train_windows(full))
