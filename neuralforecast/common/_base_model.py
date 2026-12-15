@@ -1319,6 +1319,18 @@ class BaseModel(pl.LightningModule):
                 cutoff = -self.val_size - self.test_size
                 temporal = temporal[:, :, :cutoff]
 
+            # Batches are only padded to their longest series. Without start
+            # padding, a shorter series could still start windows inside the
+            # zeros up to the dataset's longest series. Only the last
+            # input_size - 1 of those zeros can hold a valid window, so restore
+            # that much and keep the same windows as with full-width padding.
+            if not self.start_padding_enabled and "max_size" in batch:
+                extra = min(
+                    batch["max_size"] - batch["temporal"].shape[-1],
+                    self.input_size - 1,
+                )
+                if extra > 0:
+                    temporal = torch.nn.functional.pad(temporal, (extra, 0))
             temporal = self.padder_train(temporal)
 
             if temporal.shape[-1] < window_size:

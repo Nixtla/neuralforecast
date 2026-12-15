@@ -584,7 +584,9 @@ def test_loader_pads_to_longest_series_in_batch():
     assert dataset.max_size == 40
     # items are stored unpadded
     assert [dataset[i]["temporal"].shape[-1] for i in range(4)] == [5, 8, 40, 6]
-    loader = TimeSeriesDataModule(dataset, batch_size=2, shuffle_train=False).train_dataloader()
+    loader = TimeSeriesDataModule(
+        dataset, batch_size=2, shuffle_train=False
+    ).train_dataloader()
     widths = [b["temporal"].shape[-1] for b in loader]
     assert widths == [8, 40]
     # padding sits on the left and is masked out
@@ -609,5 +611,7 @@ def test_local_files_loader_pads_to_longest_series_in_batch(tmp_path):
     dataset = LocalFilesTimeSeriesDataset.from_data_directories(dirs)
     assert dataset.max_size == 40
     assert dataset[0]["temporal"].shape[-1] == 5
-    loader = TimeSeriesDataModule(dataset, batch_size=2, shuffle_train=False).train_dataloader()
+    loader = TimeSeriesDataModule(
+        dataset, batch_size=2, shuffle_train=False
+    ).train_dataloader()
     assert [b["temporal"].shape[-1] for b in loader] == [8, 40]

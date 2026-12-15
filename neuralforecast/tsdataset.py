@@ -75,14 +75,19 @@ class TimeSeriesLoader(DataLoader):
                         t = torch.nn.functional.pad(t, (width - t.shape[-1], 0))
                     padded.append({**d, "temporal": t})
                 batch = padded
+            # Training windows depend on the dataset-wide length, see
+            # BaseModel._create_windows.
+            max_size = self.dataset.max_size
             if elem["static"] is None:
                 return dict(
+                    max_size=max_size,
                     temporal=self.collate_fn([d["temporal"] for d in batch]),
                     temporal_cols=elem["temporal_cols"],
                     y_idx=elem["y_idx"],
                 )
 
             return dict(
+                max_size=max_size,
                 static=self.collate_fn([d["static"] for d in batch]),
                 static_cols=elem["static_cols"],
                 temporal=self.collate_fn([d["temporal"] for d in batch]),
@@ -213,9 +218,8 @@ class TimeSeriesDataset(BaseTimeSeriesDataset):
         if isinstance(idx, int):
             # Parse temporal data
             # Padding to the batch's longest series happens in the loader
-            temporal = self.temporal[self.indptr[idx] : self.indptr[idx + 1], :].permute(
-                1, 0
-            )
+            temporal = self.temporal[self.indptr[idx] : self.indptr[idx + 1]]
+            temporal = temporal.permute(1, 0)
 
             # Add static data if available
             static = None if self.static is None else self.static[idx, :]
