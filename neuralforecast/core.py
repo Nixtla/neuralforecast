@@ -1345,15 +1345,15 @@ class NeuralForecast:
                 # if we have futr_exog we'll have extra rows with the future values
                 futr_rows = df[target_col].isnull()
                 futr_df = df.loc[
-                    futr_rows, [self.id_col, self.time_col] + futr_exog_cols
+                    futr_rows, [id_col, time_col] + futr_exog_cols
                 ].copy()
                 df = df[~futr_rows].copy()
             else:
                 futr_df = None
             if static_cols:
                 static_df = (
-                    df[[self.id_col] + static_cols]
-                    .groupby(self.id_col, observed=True)
+                    df[[id_col] + static_cols]
+                    .groupby(id_col, observed=True)
                     .head(1)
                 )
                 df = df.drop(columns=static_cols)
