@@ -806,14 +806,14 @@ class NeuralForecast:
     @staticmethod
     def _has_missing(s, mask=None) -> bool:
         if isinstance(s, pd.Series):
-            missing = s.isna()
+            missing = s.isna().to_numpy()
         elif isinstance(s, pl_Series) and not s.dtype.is_numeric():
             missing = s.is_null()
         else:
             missing = ufp.is_nan_or_none(s)
         if not missing.any():
             return False
-        return mask is None or bool((missing.to_numpy() & mask).any())
+        return mask is None or bool((missing & mask).any())
 
     def _check_nan(self, df, static_df, id_col, time_col, target_col):
         cols_with_nans = []
@@ -823,7 +823,10 @@ class NeuralForecast:
         ]
         available_mask = None
         if "available_mask" in temporal_cols:
-            available_mask = df["available_mask"].to_numpy().astype(bool, copy=False)
+            available_mask = df["available_mask"]
+            if isinstance(available_mask, pd.Series):
+                available_mask = available_mask.to_numpy()
+            available_mask = available_mask != 0
 
         if "sample_weight" in temporal_cols:
             sw_vals = df["sample_weight"]
