@@ -957,3 +957,50 @@ def test_pandas_categorical_predictions_match_object(stream):
         nf.fit(train, static_df=static)
         predictions.append(nf.predict(futr_df=future))
     pd.testing.assert_frame_equal(predictions[0], predictions[1], check_exact=True)
+
+
+@pytest.mark.parametrize(
+    "dtype", [pl.String, pl.Categorical], ids=["string", "categorical"]
+)
+@pytest.mark.parametrize("stream", ["hist", "stat"], ids=["historical", "static"])
+def test_polars_string_categorical_predictions_match_pandas(dtype, stream):
+    df = _panel(cols=() if stream == "stat" else ("city",))
+    static_df = (
+        pd.DataFrame({"unique_id": [f"s{u}" for u in range(4)], "city": CITIES})
+        if stream == "stat"
+        else None
+    )
+    predictions = []
+    for to_polars in (False, True):
+        train, static = df, static_df
+        if to_polars:
+            cast = pl.col("city").cast(dtype)
+            if stream == "stat":
+                train = pl.from_pandas(df)
+                static = pl.from_pandas(static_df).with_columns(cast)
+            else:
+                train = pl.from_pandas(df).with_columns(cast)
+        nf = NeuralForecast(models=[_city_model(stream)], freq=1)
+        nf.fit(train, static_df=static)
+        predictions.append(nf.predict())
+    np.testing.assert_array_equal(
+        predictions[0]["MLP"].to_numpy(), predictions[1]["MLP"].to_numpy()
+    )
+
+
+def test_polars_string_column_with_null_still_raises():
+    df = pl.from_pandas(_panel(cols=("city",))).with_columns(
+        pl.when(pl.col("ds") == 3).then(None).otherwise(pl.col("city")).alias("city")
+    )
+    nf = NeuralForecast(models=[_city_model("hist")], freq=1)
+    with pytest.raises(ValueError, match="missing values"):
+        nf.fit(df)
+
+
+def _city_model(stream):
+    return _model(
+        MLP,
+        **{f"{stream}_exog_list": ["city"]},
+        cat_exog_list=["city"],
+        categorical_cardinalities={"city": len(CITIES)},
+    )

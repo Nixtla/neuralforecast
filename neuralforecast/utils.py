@@ -4,7 +4,7 @@ __all__ = ['AirPassengers', 'AirPassengersDF', 'unique_id', 'ds', 'y', 'AirPasse
            'time_features_from_frequency_str', 'augment_calendar_df', 'get_indexer_raise_missing',
            'PredictionIntervals', 'add_conformal_distribution_intervals', 'add_conformal_error_intervals',
            'get_prediction_interval_method', 'level_to_quantiles', 'quantiles_to_level',
-           'estimate_ar1_rho', 'interp_2d', 'gaussian_copula_sample',
+           'estimate_ar1_rho', 'estimate_ar1_rho_batch', 'interp_2d', 'gaussian_copula_sample',
            'schaake_shuffle_sample', 'sample_from_quantiles',
            'DEFAULT_QUANTILE_GRID', 'VALID_SIMULATION_METHODS',
            'extract_y_hist']
@@ -426,9 +426,11 @@ def augment_calendar_df(df, freq="H"):
 
     Returns:
         Tuple[pd.DataFrame, List[str]]: Tuple of (augmented DataFrame, list of feature column names).
-    """
-    df = df.copy()
 
+    Raises:
+        ValueError: If `df` already has a column named like one of the calendar
+            features for `freq`.
+    """
     freq_map = {
         "Q": ["month"],
         "M": ["month"],
@@ -448,6 +450,14 @@ def augment_calendar_df(df, freq="H"):
         ],
     }
 
+    clashing = [col for col in freq_map[freq] if col in df.columns]
+    if clashing:
+        raise ValueError(
+            f"df already has columns named {clashing}, which augment_calendar_df "
+            "adds as calendar features. Rename or drop them first."
+        )
+
+    df = df.copy()
     ds_col = pd.to_datetime(df.ds.values)
     ds_data = np.vstack(
         [feat(ds_col) for feat in time_features_from_frequency_str(freq)]
@@ -733,18 +743,73 @@ def estimate_ar1_rho(y):
     Returns:
         rho: scalar tensor, clipped to (-0.99, 0.99).
     """
-    y = y[~torch.isnan(y)]
-    if len(y) < 3:
-        return torch.tensor(0.0, dtype=torch.float64)
-    y_diff = y[1:] - y[:-1]
-    x, z = y_diff[:-1], y_diff[1:]
-    x = x - x.mean()
-    z = z - z.mean()
-    denom = torch.sqrt((x * x).sum() * (z * z).sum())
-    if denom < 1e-15:
-        return torch.tensor(0.0, dtype=torch.float64)
-    rho = (x * z).sum() / denom
-    return rho.clamp(-0.99, 0.99)
+    return estimate_ar1_rho_batch([y])[0]
+
+
+def estimate_ar1_rho_batch(y_hist, max_chunk_values=2**22):
+    """Estimate the AR(1) correlation coefficient of many series at once.
+
+    NaNs are dropped before differencing, so the values on both sides of a gap
+    are joined. Series with fewer than 3 observed values, or with constant
+    differences, get 0.
+
+    Args:
+        y_hist: list of 1-D tensors of any length (may contain NaN).
+        max_chunk_values: series are padded to a common length in chunks of at
+            most this many values (a longer series gets a chunk of its own),
+            which bounds the memory used.
+
+    Returns:
+        rhos: (n_series,) tensor with the dtype of the inputs, clipped to
+            (-0.99, 0.99).
+    """
+    if len(y_hist) == 0:
+        return torch.zeros(0, dtype=torch.float64)
+    lengths = [len(y) for y in y_hist]
+    rhos = []
+    start = 0
+    while start < len(y_hist):
+        end, longest = start + 1, lengths[start]
+        while end < len(y_hist):
+            longest_next = max(longest, lengths[end])
+            if longest_next * (end - start + 1) > max_chunk_values:
+                break
+            end, longest = end + 1, longest_next
+        rhos.append(_estimate_ar1_rho_padded(y_hist[start:end]))
+        start = end
+    return torch.cat(rhos)
+
+
+def _estimate_ar1_rho_padded(y_hist):
+    dtype = y_hist[0].dtype
+    Y = torch.nn.utils.rnn.pad_sequence(
+        list(y_hist), batch_first=True, padding_value=float("nan")
+    )
+    # Move the NaNs of each row to the end (a stable sort keeps the order of the
+    # observed values), so differencing joins the values around a gap.
+    isnan = torch.isnan(Y)
+    order = torch.sort(isnan.to(torch.int8), dim=1, stable=True).indices
+    Y = Y.gather(1, order)
+    n_obs = (~isnan).sum(1)
+    y_diff = Y[:, 1:] - Y[:, :-1]
+    x, z = y_diff[:, :-1], y_diff[:, 1:]
+    # x and z hold n_obs - 2 valid values per row
+    m = (n_obs - 2).clamp(min=0)
+    valid = torch.arange(x.shape[1], device=Y.device).unsqueeze(0) < m.unsqueeze(1)
+    x = torch.where(valid, x, 0.0)
+    z = torch.where(valid, z, 0.0)
+    cnt = m.clamp(min=1).to(dtype).unsqueeze(1)
+    x = torch.where(valid, x - x.sum(1, keepdim=True) / cnt, 0.0)
+    z = torch.where(valid, z - z.sum(1, keepdim=True) / cnt, 0.0)
+    denom = torch.sqrt((x * x).sum(1) * (z * z).sum(1))
+    ok = (n_obs >= 3) & (denom >= 1e-15)
+    rho = (x * z).sum(1) / torch.where(ok, denom, torch.ones_like(denom))
+    return torch.where(ok, rho.clamp(-0.99, 0.99), torch.zeros_like(rho))
+
+
+# Values per block when the samplers transform and interpolate in blocks of
+# series (2**18 float64 values is 2 MiB per intermediate tensor).
+_SAMPLER_BLOCK_VALUES = 2**18
 
 
 def interp_2d(x, xp, fp):
@@ -762,7 +827,7 @@ def interp_2d(x, xp, fp):
         result: (N, n_paths) interpolated values.
     """
     Q = xp.shape[0]
-    idx = torch.searchsorted(xp.expand(x.shape[0], -1), x).clamp(1, Q - 1)
+    idx = torch.searchsorted(xp, x).clamp(1, Q - 1)
     x0 = xp[idx - 1]
     x1 = xp[idx]
     f0 = fp.gather(1, idx - 1)
@@ -809,10 +874,8 @@ def gaussian_copula_sample(
     q_hi = quantile_positions[-1]
     sqrt2 = math.sqrt(2.0)
 
-    # Compute one rho per series (variable-length NaN filtering: kept as loop).
-    rhos = torch.stack(
-        [estimate_ar1_rho(y).to(dtype) for y in y_hist]
-    )  # (n_series,)
+    # Compute one rho per series.
+    rhos = estimate_ar1_rho_batch(y_hist).to(dtype)  # (n_series,)
 
     # Build batched Toeplitz correlation matrices: (n_series, H, H)
     R = rhos.abs().view(n_series, 1, 1) ** abs_diff.unsqueeze(0)
@@ -837,18 +900,26 @@ def gaussian_copula_sample(
         remaining[ok_idx] = False
     # Series still in `remaining` keep the identity Ls (independent samples).
 
-    # Single batched randn draw + correlated transform: (n_series, H, n_paths)
+    # Single batched randn draw: (n_series, H, n_paths)
     Z = torch.randn(n_series, H, n_paths, dtype=dtype, generator=gen)
-    Y = torch.bmm(Ls, Z)                                  # (n_series, H, n_paths)
-    U = 0.5 * (1.0 + torch.erf(Y / sqrt2))
-    U = U.clamp(q_lo, q_hi)
 
-    # Single batched interpolation: reshape to (n_series*H, n_paths), interpolate,
-    # then reshape back to (n_series, n_paths, H).
-    U_flat = U.reshape(n_series * H, n_paths)
-    qv_flat = quantile_values.reshape(n_series * H, Q)
-    samples_flat = interp_2d(U_flat, quantile_positions, qv_flat)  # (n_series*H, n_paths)
-    return samples_flat.view(n_series, H, n_paths).permute(0, 2, 1).contiguous()
+    # Transform and interpolate a block of series at a time. The intermediate
+    # tensors then stay bounded instead of growing with n_series * H * n_paths.
+    samples = torch.empty(n_series, n_paths, H, dtype=dtype)
+    block = max(1, _SAMPLER_BLOCK_VALUES // (H * n_paths))
+    for start in range(0, n_series, block):
+        rows = slice(start, start + block)
+        Y = torch.bmm(Ls[rows], Z[rows])  # (k, H, n_paths)
+        U = 0.5 * (1.0 + torch.erf(Y / sqrt2))
+        U = U.clamp(q_lo, q_hi)
+        k = U.shape[0]
+        samples_flat = interp_2d(
+            U.reshape(k * H, n_paths),
+            quantile_positions,
+            quantile_values[rows].reshape(k * H, Q),
+        )
+        samples[rows] = samples_flat.view(k, H, n_paths).permute(0, 2, 1)
+    return samples
 
 
 def schaake_shuffle_sample(
@@ -872,9 +943,10 @@ def schaake_shuffle_sample(
     with replacement otherwise (a short history therefore yields duplicated,
     less diverse templates).
 
-    The uniform draw and CDF inversion are batched across all series. The
-    template extraction loop remains per-series because each series may have
-    a different NaN-filtered history length.
+    The uniform draw is batched across all series, and the CDF inversion runs
+    on blocks of series to keep memory bounded. The template extraction loop
+    remains per-series because each series may have a different NaN-filtered
+    history length.
 
     Args:
         quantile_positions: (Q,) sorted quantile levels in (0, 1), tensor.
@@ -904,18 +976,20 @@ def schaake_shuffle_sample(
     U_all = torch.empty(n_series, H, n_paths, dtype=dtype)
     U_all.uniform_(q_lo.item(), q_hi.item(), generator=gen)
 
-    # Batched CDF inversion: reshape to (n_series*H, n_paths), interpolate,
-    # then restore to (n_series, H, n_paths).
-    U_flat = U_all.view(n_series * H, n_paths)
-    qv_flat = quantile_values.reshape(n_series * H, Q)
-    raw_all = interp_2d(U_flat, quantile_positions, qv_flat).view(
-        n_series, H, n_paths
-    )  # (n_series, H, n_paths)
-
     simulations = torch.empty((n_series, n_paths, H), dtype=dtype)
 
+    # CDF inversion runs on a block of series at a time, which keeps the
+    # intermediate tensors bounded.
+    block = max(1, _SAMPLER_BLOCK_VALUES // (H * n_paths))
     for i in range(n_series):
-        raw_samples = raw_all[i]  # (H, n_paths)
+        if i % block == 0:
+            k = min(block, n_series - i)
+            raw_block = interp_2d(
+                U_all[i : i + k].reshape(k * H, n_paths),
+                quantile_positions,
+                quantile_values[i : i + k].reshape(k * H, Q),
+            ).view(k, H, n_paths)
+        raw_samples = raw_block[i % block]  # (H, n_paths)
 
         # Extract historical trajectory templates
         yi = y_hist[i]
@@ -970,14 +1044,8 @@ def extract_y_hist(dataset):
     Returns:
         list of 1-D tensors, one per series.
     """
-    y_idx = dataset.y_idx
-    temporal = dataset.temporal[:, y_idx]
-    y_hist = []
-    for i in range(dataset.n_groups):
-        start = dataset.indptr[i]
-        end = dataset.indptr[i + 1]
-        y_hist.append(temporal[start:end])
-    return y_hist
+    sizes = np.diff(dataset.indptr).tolist()
+    return list(torch.split(dataset.temporal[:, dataset.y_idx], sizes))
 
 
 def sample_from_quantiles(
@@ -1018,8 +1086,9 @@ def sample_from_quantiles(
     quantile_positions_t = torch.as_tensor(
         quantile_positions[sort_idx], dtype=torch.float64
     )
+    quantile_values = np.asarray(quantile_values)
     quantile_values_t = torch.as_tensor(
-        np.asarray(quantile_values)[..., sort_idx], dtype=torch.float64
+        quantile_values[..., sort_idx], dtype=torch.float64
     )
 
     sampler = {
@@ -1037,8 +1106,10 @@ def sample_from_quantiles(
 
     if isinstance(samples, torch.Tensor):
         if samples.dtype == torch.bfloat16:
-            return samples.float().numpy()
-        return samples.numpy()
+            samples = samples.float()
+        samples = samples.numpy()
+    if quantile_values.dtype == np.float32:
+        samples = samples.astype(np.float32, copy=False)
     return samples
 
 

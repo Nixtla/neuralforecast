@@ -1,5 +1,7 @@
 """Tests for neuralforecast simulation."""
 
+import warnings
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -12,6 +14,50 @@ from tests.helpers.iqloss import calibrated_iqloss_nf
 def _get_model_cols(df):
     """Get model columns (everything except unique_id, ds, sample_id)."""
     return [c for c in df.columns if c not in ("unique_id", "ds", "sample_id")]
+
+
+@pytest.mark.parametrize("backend", ["pandas", "polars"])
+def test_sample_frame_preserves_keys_and_path_order(backend, monkeypatch):
+    from neuralforecast import NeuralForecast
+    from neuralforecast.losses.pytorch import MQLoss
+    from neuralforecast.models import MLP
+
+    df = pd.DataFrame(
+        {
+            "series": np.repeat(["alpha", "beta"], 20),
+            "time": np.tile(2**53 + np.arange(20), 2),
+            "y": np.arange(40, dtype=np.float32),
+        }
+    )
+    if backend == "polars":
+        pl = pytest.importorskip("polars")
+        df = pl.from_pandas(df).with_columns(
+            pl.col("series").cast(pl.Enum(["alpha", "beta"]))
+        )
+    nf = NeuralForecast(
+        [MLP(h=3, input_size=6, hidden_size=8, max_steps=1, loss=MQLoss(level=[80]))],
+        freq=1,
+    )
+    nf.fit(df, id_col="series", time_col="time")
+    future = nf.make_future_dataframe()
+    if backend == "polars":
+
+        def fail_conversion(*args, **kwargs):
+            pytest.fail("Polars simulation converted the frame to pandas")
+
+        monkeypatch.setattr(pl.DataFrame, "to_pandas", fail_conversion)
+    result = nf.simulate(n_paths=3, seed=0)
+    for col in ("series", "time"):
+        assert result[col].to_list() == future[col].to_list() * 3
+    assert (
+        result["sample_id"].to_list() == np.repeat(np.arange(3), len(future)).tolist()
+    )
+    if backend == "pandas":
+        assert result["series"].dtype == future["series"].dtype
+        assert result["MLP"].dtype == np.float32
+    else:
+        assert result.schema["series"] == future.schema["series"]
+        assert result.schema["MLP"] == pl.Float32
 
 
 class TestSimulation:
@@ -747,6 +793,64 @@ class TestEstimateAR1Rho:
         rho = estimate_ar1_rho(y)
         assert -0.99 <= rho.item() <= 0.99
 
+    def test_alternating_differences(self):
+        """Differences that flip sign every step are perfectly anti-correlated."""
+        from neuralforecast.utils import estimate_ar1_rho
+
+        y = torch.tensor([0.0, 1.0] * 10)
+        assert estimate_ar1_rho(y).item() == pytest.approx(-0.99)
+
+    def test_nan_gap_joins_neighbours(self):
+        """Values on both sides of a gap are differenced as if adjacent."""
+        from neuralforecast.utils import estimate_ar1_rho
+
+        y = torch.tensor([float("nan"), 0.0, 1.0, float("nan"), 0.0, 1.0, 0.0, 1.0])
+        assert estimate_ar1_rho(y).item() == pytest.approx(-0.99)
+
+    @staticmethod
+    def _panel(dtype):
+        g = torch.Generator().manual_seed(0)
+        walk = torch.cumsum(torch.randn(50, generator=g, dtype=dtype), 0)
+        gaps = walk.clone()
+        gaps[[3, 4, 10, 25, 26, 27]] = float("nan")
+        leading = walk.clone()
+        leading[:20] = float("nan")
+        return [
+            walk,
+            gaps,
+            leading,
+            walk[:7] * 1e3,
+            torch.full((10,), 5.0, dtype=dtype),
+            torch.tensor([1.0, 2.0], dtype=dtype),
+            torch.tensor([], dtype=dtype),
+        ]
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+    def test_batch_matches_each_series_alone(self, dtype):
+        """Padding a series next to longer or shorter ones doesn't change its rho."""
+        from neuralforecast.utils import estimate_ar1_rho, estimate_ar1_rho_batch
+
+        y_hist = self._panel(dtype)
+        expected = torch.stack([estimate_ar1_rho(y) for y in y_hist])
+        result = estimate_ar1_rho_batch(y_hist)
+        assert result.dtype == dtype
+        torch.testing.assert_close(result, expected)
+
+    @pytest.mark.parametrize("max_chunk_values", [1, 60, 120])
+    def test_chunking_does_not_change_result(self, max_chunk_values):
+        from neuralforecast.utils import estimate_ar1_rho_batch
+
+        y_hist = self._panel(torch.float64)
+        torch.testing.assert_close(
+            estimate_ar1_rho_batch(y_hist, max_chunk_values=max_chunk_values),
+            estimate_ar1_rho_batch(y_hist),
+        )
+
+    def test_batch_of_no_series(self):
+        from neuralforecast.utils import estimate_ar1_rho_batch
+
+        assert estimate_ar1_rho_batch([]).shape == (0,)
+
     def test_known_positive_autocorrelation(self):
         """A smooth trending series should produce positive rho."""
         from neuralforecast.utils import estimate_ar1_rho
@@ -759,7 +863,36 @@ class TestEstimateAR1Rho:
         assert -0.99 <= rho.item() <= 0.99
 
 
+def test_extract_y_hist_matches_indptr_slices():
+    """`extract_y_hist` should return the `indptr` slices of the target column."""
+    from types import SimpleNamespace
+
+    from neuralforecast.utils import extract_y_hist
+
+    sizes = np.array([3, 1, 5, 2])
+    indptr = np.append(0, sizes.cumsum())
+    temporal = torch.randn(int(indptr[-1]), 3)
+    dataset = SimpleNamespace(
+        temporal=temporal, y_idx=1, indptr=indptr, n_groups=len(sizes)
+    )
+    y_hist = extract_y_hist(dataset)
+    assert len(y_hist) == len(sizes)
+    for i, y in enumerate(y_hist):
+        assert torch.equal(y, temporal[indptr[i] : indptr[i + 1], 1])
+
+
 class TestInterp2D:
+    def test_no_non_contiguous_warning(self):
+        """searchsorted should get 1-D boundaries, so no warning is raised."""
+        from neuralforecast.utils import interp_2d
+
+        xp = torch.linspace(0.1, 0.9, 5)
+        fp = torch.sort(torch.randn(4, 5), dim=1).values
+        x = torch.rand(4, 6) * 0.8 + 0.1
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            interp_2d(x, xp, fp)
+
     def test_exact_knots(self):
         """Querying at knot positions should return exact knot values."""
         from neuralforecast.utils import interp_2d
@@ -1090,6 +1223,46 @@ class TestSchaakeShuffleSample:
 
 class TestSampleFromQuantiles:
     """Test the shared sample_from_quantiles dispatcher."""
+
+    @pytest.mark.parametrize("method", ["gaussian_copula", "schaake_shuffle"])
+    def test_sample_dtype_follows_quantile_forecasts(self, method, setup_dataset):
+        from neuralforecast.utils import sample_from_quantiles
+
+        values = np.tile([1.0, 2.0, 4.0], (setup_dataset.n_groups, 3, 1))
+        kwargs = dict(
+            quantile_positions=[0.1, 0.5, 0.9],
+            dataset=setup_dataset,
+            n_paths=5,
+            seed=7,
+            method=method,
+        )
+        double = sample_from_quantiles(quantile_values=values, **kwargs)
+        single = sample_from_quantiles(
+            quantile_values=values.astype(np.float32), **kwargs
+        )
+        assert double.dtype == np.float64
+        assert single.dtype == np.float32
+        np.testing.assert_array_equal(single, double.astype(np.float32))
+
+    @pytest.mark.parametrize("method", ["gaussian_copula", "schaake_shuffle"])
+    def test_blocks_of_series_match_one_block(self, method, monkeypatch):
+        import neuralforecast.utils as utils
+
+        rng = np.random.default_rng(0)
+        n_series, H, n_paths = 5, 4, 6
+        values = np.sort(rng.normal(size=(n_series, H, 3)), axis=-1)
+        kwargs = dict(
+            quantile_positions=torch.tensor([0.1, 0.5, 0.9], dtype=torch.float64),
+            quantile_values=torch.as_tensor(values),
+            y_hist=[torch.as_tensor(rng.normal(size=20).cumsum()) for _ in range(5)],
+            n_paths=n_paths,
+            seed=0,
+        )
+        sampler = getattr(utils, f"{method}_sample")
+        one_block = sampler(**kwargs)
+        # Two series per block, so the last block is partial.
+        monkeypatch.setattr(utils, "_SAMPLER_BLOCK_VALUES", 2 * H * n_paths)
+        torch.testing.assert_close(sampler(**kwargs), one_block, rtol=0, atol=0)
 
     def test_invalid_method_raises(self):
         from neuralforecast.utils import sample_from_quantiles

@@ -51,22 +51,13 @@ class _IdentityBasis(nn.Module):
                 raise Exception(
                     "Cubic interpolation not available with multiple outputs."
                 )
-            batch_size = len(backcast)
-            knots = knots[:, None, :, :]
-            forecast = torch.zeros(
-                (len(knots), self.forecast_size), device=knots.device
+            # [B,1,K] -> [B,1,1,K]; size=(1,H) keeps the singleton height dim
+            forecast = F.interpolate(
+                knots[:, None, :, :],
+                size=(1, self.forecast_size),
+                mode="bicubic",
             )
-            n_batches = int(np.ceil(len(knots) / batch_size))
-            for i in range(n_batches):
-                forecast_i = F.interpolate(
-                    knots[i * batch_size : (i + 1) * batch_size],
-                    size=self.forecast_size,
-                    mode="bicubic",
-                )
-                forecast[i * batch_size : (i + 1) * batch_size] += forecast_i[
-                    :, 0, 0, :
-                ]  # [B,None,H,H] -> [B,H]
-            forecast = forecast[:, None, :]  # [B,H] -> [B,None,H]
+            forecast = forecast[:, :, 0, :]  # [B,1,1,H] -> [B,1,H]
 
         # [B,Q,H] -> [B,H,Q]
         forecast = forecast.permute(0, 2, 1)
