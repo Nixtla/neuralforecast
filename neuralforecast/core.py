@@ -804,10 +804,16 @@ class NeuralForecast:
         return dataset, uids, last_dates, ds
 
     @staticmethod
-    def _has_missing(s) -> bool:
-        if isinstance(s, pl_Series) and not s.dtype.is_numeric():
-            return bool(s.is_null().any())
-        return bool(ufp.is_nan_or_none(s).any())
+    def _has_missing(s, mask=None) -> bool:
+        if isinstance(s, pd.Series):
+            missing = s.isna().to_numpy()
+        elif isinstance(s, pl_Series) and not s.dtype.is_numeric():
+            missing = s.is_null()
+        else:
+            missing = ufp.is_nan_or_none(s)
+        if not missing.any():
+            return False
+        return mask is None or bool((missing & mask).any())
 
     def _check_nan(self, df, static_df, id_col, time_col, target_col):
         cols_with_nans = []
@@ -815,16 +821,18 @@ class NeuralForecast:
         temporal_cols = [target_col] + [
             c for c in df.columns if c not in (id_col, time_col, target_col)
         ]
+        available_mask = None
         if "available_mask" in temporal_cols:
-            available_mask = df["available_mask"].to_numpy().astype(bool)
-        else:
-            available_mask = np.full(df.shape[0], True)
-
-        df_to_check = ufp.filter_with_mask(df, available_mask)
+            available_mask = df["available_mask"]
+            if isinstance(available_mask, pd.Series):
+                available_mask = available_mask.to_numpy()
+            available_mask = available_mask != 0
 
         if "sample_weight" in temporal_cols:
-            sw_vals = df_to_check["sample_weight"]
-            if ufp.is_nan_or_none(sw_vals).any():
+            sw_vals = df["sample_weight"]
+            if available_mask is not None:
+                sw_vals = ufp.filter_with_mask(sw_vals, available_mask)
+            if self._has_missing(sw_vals):
                 raise ValueError("sample_weight column contains NaN values.")
             if (sw_vals.to_numpy() < 0).any():
                 raise ValueError("sample_weight column must be non-negative.")
@@ -832,7 +840,7 @@ class NeuralForecast:
         for col in temporal_cols:
             if col == "sample_weight":
                 continue
-            if self._has_missing(df_to_check[col]):
+            if self._has_missing(df[col], available_mask):
                 cols_with_nans.append(col)
 
         if static_df is not None:
