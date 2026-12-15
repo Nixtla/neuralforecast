@@ -1244,6 +1244,26 @@ class TestSampleFromQuantiles:
         assert single.dtype == np.float32
         np.testing.assert_array_equal(single, double.astype(np.float32))
 
+    @pytest.mark.parametrize("method", ["gaussian_copula", "schaake_shuffle"])
+    def test_blocks_of_series_match_one_block(self, method, monkeypatch):
+        import neuralforecast.utils as utils
+
+        rng = np.random.default_rng(0)
+        n_series, H, n_paths = 5, 4, 6
+        values = np.sort(rng.normal(size=(n_series, H, 3)), axis=-1)
+        kwargs = dict(
+            quantile_positions=torch.tensor([0.1, 0.5, 0.9], dtype=torch.float64),
+            quantile_values=torch.as_tensor(values),
+            y_hist=[torch.as_tensor(rng.normal(size=20).cumsum()) for _ in range(5)],
+            n_paths=n_paths,
+            seed=0,
+        )
+        sampler = getattr(utils, f"{method}_sample")
+        one_block = sampler(**kwargs)
+        # Two series per block, so the last block is partial.
+        monkeypatch.setattr(utils, "_SAMPLER_BLOCK_VALUES", 2 * H * n_paths)
+        torch.testing.assert_close(sampler(**kwargs), one_block, rtol=0, atol=0)
+
     def test_invalid_method_raises(self):
         from neuralforecast.utils import sample_from_quantiles
 
