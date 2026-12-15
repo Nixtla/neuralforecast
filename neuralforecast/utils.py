@@ -807,6 +807,11 @@ def _estimate_ar1_rho_padded(y_hist):
     return torch.where(ok, rho.clamp(-0.99, 0.99), torch.zeros_like(rho))
 
 
+# Values per block when the samplers transform and interpolate in blocks of
+# series (2**18 float64 values is 2 MiB per intermediate tensor).
+_SAMPLER_BLOCK_VALUES = 2**18
+
+
 def interp_2d(x, xp, fp):
     """Vectorised 1-D linear interpolation across rows.
 
@@ -895,18 +900,26 @@ def gaussian_copula_sample(
         remaining[ok_idx] = False
     # Series still in `remaining` keep the identity Ls (independent samples).
 
-    # Single batched randn draw + correlated transform: (n_series, H, n_paths)
+    # Single batched randn draw: (n_series, H, n_paths)
     Z = torch.randn(n_series, H, n_paths, dtype=dtype, generator=gen)
-    Y = torch.bmm(Ls, Z)                                  # (n_series, H, n_paths)
-    U = 0.5 * (1.0 + torch.erf(Y / sqrt2))
-    U = U.clamp(q_lo, q_hi)
 
-    # Single batched interpolation: reshape to (n_series*H, n_paths), interpolate,
-    # then reshape back to (n_series, n_paths, H).
-    U_flat = U.reshape(n_series * H, n_paths)
-    qv_flat = quantile_values.reshape(n_series * H, Q)
-    samples_flat = interp_2d(U_flat, quantile_positions, qv_flat)  # (n_series*H, n_paths)
-    return samples_flat.view(n_series, H, n_paths).permute(0, 2, 1).contiguous()
+    # Transform and interpolate a block of series at a time. The intermediate
+    # tensors then stay bounded instead of growing with n_series * H * n_paths.
+    samples = torch.empty(n_series, n_paths, H, dtype=dtype)
+    block = max(1, _SAMPLER_BLOCK_VALUES // (H * n_paths))
+    for start in range(0, n_series, block):
+        rows = slice(start, start + block)
+        Y = torch.bmm(Ls[rows], Z[rows])  # (k, H, n_paths)
+        U = 0.5 * (1.0 + torch.erf(Y / sqrt2))
+        U = U.clamp(q_lo, q_hi)
+        k = U.shape[0]
+        samples_flat = interp_2d(
+            U.reshape(k * H, n_paths),
+            quantile_positions,
+            quantile_values[rows].reshape(k * H, Q),
+        )
+        samples[rows] = samples_flat.view(k, H, n_paths).permute(0, 2, 1)
+    return samples
 
 
 def schaake_shuffle_sample(
@@ -930,9 +943,10 @@ def schaake_shuffle_sample(
     with replacement otherwise (a short history therefore yields duplicated,
     less diverse templates).
 
-    The uniform draw and CDF inversion are batched across all series. The
-    template extraction loop remains per-series because each series may have
-    a different NaN-filtered history length.
+    The uniform draw is batched across all series, and the CDF inversion runs
+    on blocks of series to keep memory bounded. The template extraction loop
+    remains per-series because each series may have a different NaN-filtered
+    history length.
 
     Args:
         quantile_positions: (Q,) sorted quantile levels in (0, 1), tensor.
@@ -962,18 +976,20 @@ def schaake_shuffle_sample(
     U_all = torch.empty(n_series, H, n_paths, dtype=dtype)
     U_all.uniform_(q_lo.item(), q_hi.item(), generator=gen)
 
-    # Batched CDF inversion: reshape to (n_series*H, n_paths), interpolate,
-    # then restore to (n_series, H, n_paths).
-    U_flat = U_all.view(n_series * H, n_paths)
-    qv_flat = quantile_values.reshape(n_series * H, Q)
-    raw_all = interp_2d(U_flat, quantile_positions, qv_flat).view(
-        n_series, H, n_paths
-    )  # (n_series, H, n_paths)
-
     simulations = torch.empty((n_series, n_paths, H), dtype=dtype)
 
+    # CDF inversion runs on a block of series at a time, which keeps the
+    # intermediate tensors bounded.
+    block = max(1, _SAMPLER_BLOCK_VALUES // (H * n_paths))
     for i in range(n_series):
-        raw_samples = raw_all[i]  # (H, n_paths)
+        if i % block == 0:
+            k = min(block, n_series - i)
+            raw_block = interp_2d(
+                U_all[i : i + k].reshape(k * H, n_paths),
+                quantile_positions,
+                quantile_values[i : i + k].reshape(k * H, Q),
+            ).view(k, H, n_paths)
+        raw_samples = raw_block[i % block]  # (H, n_paths)
 
         # Extract historical trajectory templates
         yi = y_hist[i]
@@ -1070,8 +1086,9 @@ def sample_from_quantiles(
     quantile_positions_t = torch.as_tensor(
         quantile_positions[sort_idx], dtype=torch.float64
     )
+    quantile_values = np.asarray(quantile_values)
     quantile_values_t = torch.as_tensor(
-        np.asarray(quantile_values)[..., sort_idx], dtype=torch.float64
+        quantile_values[..., sort_idx], dtype=torch.float64
     )
 
     sampler = {
@@ -1089,8 +1106,10 @@ def sample_from_quantiles(
 
     if isinstance(samples, torch.Tensor):
         if samples.dtype == torch.bfloat16:
-            return samples.float().numpy()
-        return samples.numpy()
+            samples = samples.float()
+        samples = samples.numpy()
+    if quantile_values.dtype == np.float32:
+        samples = samples.astype(np.float32, copy=False)
     return samples
 
 
