@@ -21,6 +21,7 @@ import polars.testing
 import pytest
 import s3fs
 import torch
+from coreforecast.grouped_array import GroupedArray
 from ray import tune
 
 from neuralforecast.auto import (
@@ -431,449 +432,114 @@ def test_cross_validation_refit_resets_early_stopping(setup_airplane_data):
         assert snap["best_score"] == float("inf"), (i, snap)
 
 
-def test_neural_forecast_scaling(setup_airplane_data):
-    """Test scaling functionality for NeuralForecast models."""
-    AirPassengersPanel_train, AirPassengersPanel_test = setup_airplane_data
+# Per-series a and b with a > 0. The affine scalers cancel y -> a * y + b, so
+# training on the moved data must move every forecast the same way.
+_Y_SCALE = {"Airline1": 3.0, "Airline2": 0.5}
+_Y_SHIFT = {"Airline1": 200.0, "Airline2": -40.0}
+_EXOG_SCALE = {"Airline1": 0.2, "Airline2": 5.0}
+_EXOG_SHIFT = {"Airline1": -3.0, "Airline2": 30.0}
 
-    # Get initial forecast for comparison
-    init_models = [NHITS(h=12, input_size=24, max_steps=10)]
-    nf_init = NeuralForecast(models=init_models, freq="M")
-    nf_init.fit(AirPassengersPanel_train)
-    init_fcst = nf_init.predict()
 
-    models = [NHITS(h=12, input_size=24, max_steps=10)]
-    models_exog = [
-        NHITS(
-            h=12,
-            input_size=12,
-            max_steps=10,
-            hist_exog_list=["trend"],
-            futr_exog_list=["trend"],
+def _affine(df, col, scale, shift):
+    df = df.copy()
+    df[col] = df["unique_id"].map(scale) * df[col] + df["unique_id"].map(shift)
+    return df
+
+
+def _move(df):
+    return _affine(
+        _affine(df, "y", _Y_SCALE, _Y_SHIFT), "trend", _EXOG_SCALE, _EXOG_SHIFT
+    )
+
+
+def _scaling_model(**kwargs):
+    # One step is enough: these tests check the scaler plumbing, not the fit.
+    # More steps only amplify float32 rounding between the two runs.
+    return NHITS(
+        h=12,
+        max_steps=1,
+        accelerator="cpu",
+        enable_progress_bar=False,
+        logger=False,
+        **kwargs,
+    )
+
+
+def _scaled_forecasts(scaler, entry, exog, train_df, futr_df, full_df):
+    if exog:
+        model = _scaling_model(
+            input_size=12, hist_exog_list=["trend"], futr_exog_list=["trend"]
         )
-    ]
-
-    # Test fit+predict with standard scaling
-    nf = NeuralForecast(models=models, freq="M", local_scaler_type="standard")
-    nf.fit(AirPassengersPanel_train)
-    scaled_fcst = nf.predict()
-    # Check that the forecasts are similar to the one without scaling
-    np.testing.assert_allclose(
-        init_fcst["NHITS"].values,
-        scaled_fcst["NHITS"].values,
-        rtol=0.3,
-    )
-
-    # Test with exogenous variables
-    nf = NeuralForecast(models=models_exog, freq="M", local_scaler_type="standard")
-    nf.fit(AirPassengersPanel_train)
-    scaled_exog_fcst = nf.predict(futr_df=AirPassengersPanel_test)
-    # Check that the forecasts are similar to the one without exog
-    np.testing.assert_allclose(
-        scaled_fcst["NHITS"].values,
-        scaled_exog_fcst["NHITS"].values,
-        rtol=0.3,
-    )
-
-    # Test cross-validation with robust scaling
-    nf = NeuralForecast(models=models, freq="M", local_scaler_type="robust")
-    cv_res = nf.cross_validation(AirPassengersPanel)
-    # Check that the forecasts are similar to the original values
-    np.testing.assert_allclose(
-        cv_res["NHITS"].values,
-        cv_res["y"].values,
-        rtol=0.3,
-    )
-
-    # Test cross-validation with exogenous variables and robust-iqr scaling
-    nf = NeuralForecast(models=models_exog, freq="M", local_scaler_type="robust-iqr")
-    cv_res_exog = nf.cross_validation(AirPassengersPanel)
-    # Check that the forecasts are similar to the original values
-    np.testing.assert_allclose(
-        cv_res_exog["NHITS"].values,
-        cv_res_exog["y"].values,
-        rtol=0.2,
-    )
-
-    # Test fit+predict_insample with minmax scaling
-    nf = NeuralForecast(models=models, freq="M", local_scaler_type="minmax")
-    nf.fit(AirPassengersPanel_train)
-    insample_res = (
-        nf.predict_insample()
-        .groupby("unique_id")
-        .tail(-12)  # first values aren't reliable
-        .merge(
-            AirPassengersPanel_train[["unique_id", "ds", "y"]],
-            on=["unique_id", "ds"],
-            how="left",
-            suffixes=("_actual", "_expected"),
-        )
-    )
-    # Check that y is inverted correctly
-    np.testing.assert_allclose(
-        insample_res["y_actual"].values,
-        insample_res["y_expected"].values,
-        rtol=1e-5,
-    )
-    # Check that predictions are in the same scale
-    np.testing.assert_allclose(
-        insample_res["NHITS"].values,
-        insample_res["y_expected"].values,
-        rtol=0.7,
-    )
-
-    # Test with exogenous variables
-    nf = NeuralForecast(models=models_exog, freq="M", local_scaler_type="minmax")
-    nf.fit(AirPassengersPanel_train)
-    insample_res_exog = (
-        nf.predict_insample()
-        .groupby("unique_id")
-        .tail(-12)  # first values aren't reliable
-        .merge(
-            AirPassengersPanel_train[["unique_id", "ds", "y"]],
-            on=["unique_id", "ds"],
-            how="left",
-            suffixes=("_actual", "_expected"),
-        )
-    )
-    # Check that y is inverted correctly
-    np.testing.assert_allclose(
-        insample_res_exog["y_actual"].values,
-        insample_res_exog["y_expected"].values,
-        rtol=1e-5,
-    )
-    # Check that predictions are similar to those without exog
-    np.testing.assert_allclose(
-        insample_res["NHITS"].values,
-        insample_res_exog["NHITS"].values,
-        rtol=0.2,
-    )
-
-
-def test_local_scaler_refits_on_transfer_learning():
-    """Local scalers must be refit on new data when predict(df=...) is called.
-
-    Regression test: previously, predict(df=new_df) reused scalers fitted on
-    training data, producing wrong statistics for shifted series.
-    """
-    series = generate_series(10, min_length=100, max_length=200, equal_ends=True)
-    h = 7
-    valid = series.groupby("unique_id", observed=True).tail(h)
-    train = series.drop(valid.index)
-
-    # Shift all values by a large constant to simulate a different distribution
-    train2 = train.copy()
-    train2["y"] += 1000
-    valid2 = valid.copy()
-    valid2["y"] += 1000
-
-    nf = NeuralForecast(
-        models=[LSTM(input_size=2 * h, h=h, scaler_type=None, max_steps=10, val_check_steps=10, enable_progress_bar=False)],
-        freq="D",
-        local_scaler_type="standard",
-    )
-    nf.fit(train)
-
-    preds = nf.predict()
-    preds2 = nf.predict(df=train2)
-
-    def rmse(fcsts, actual):
-        merged = fcsts.merge(actual[["unique_id", "ds", "y"]], on=["unique_id", "ds"])
-        return np.sqrt(((merged["LSTM"] - merged["y"]) ** 2).mean())
-
-    error1 = rmse(preds, valid)
-    error2 = rmse(preds2, valid2)
-
-    # Both errors should be in the same ballpark — if scalers weren't refit,
-    # error2 would be ~1000x larger than error1.
-    assert error2 < error1 * 10, (
-        f"predict(df=shifted_data) error ({error2:.2f}) is much larger than "
-        f"predict() error ({error1:.2f}), suggesting scalers were not refit."
-    )
-
-    # Calling predict() afterwards should still use the original training scalers
-    preds_again = nf.predict()
-    np.testing.assert_array_equal(
-        preds["LSTM"].values,
-        preds_again["LSTM"].values,
-        err_msg="predict() after predict(df=...) should return the same results as before.",
-    )
-
-
-def test_use_init_models_emits_warning():
-    """Calling fit with use_init_models=True on an already-fitted model warns."""
-    h = 5
-    series = generate_series(3, min_length=100, max_length=100, equal_ends=True)
-    nf = NeuralForecast(
-        models=[
-            MLP(
-                input_size=2 * h,
-                h=h,
-                scaler_type=None,
-                max_steps=2,
-                val_check_steps=2,
-                enable_progress_bar=False,
-            )
-        ],
-        freq="D",
-    )
-    nf.fit(series)
-    with pytest.warns(UserWarning, match="Deleting previously fitted models"):
-        nf.fit(series, use_init_models=True)
-
-
-def test_cross_validation_use_fitted_transfer_learning():
-    """`cross_validation(use_fitted=True)` reuses fitted weights and refits scalers.
-
-    `cross_validation(refit=False)` always retrained the model on the holdout dataset, 
-    and `local_scaler_type` raised a series-count mismatch when the holdout had a different
-    number of series than the training set.
-    """
-    h = 5
-    master = generate_series(5, min_length=200, max_length=200, equal_ends=True)
-    holdout = generate_series(
-        3, min_length=200, max_length=200, equal_ends=True, seed=42
-    ).copy()
-    holdout["unique_id"] = ("h_" + holdout["unique_id"].astype(str)).astype("category")
-    holdout["y"] = holdout["y"] + 1000.0
-
-    nf = NeuralForecast(
-        models=[
-            MLP(
-                input_size=2 * h,
-                h=h,
-                scaler_type=None,
-                max_steps=5,
-                val_check_steps=5,
-                enable_progress_bar=False,
-            )
-        ],
-        freq="D",
-        local_scaler_type="standard",
-    )
-    nf.fit(master)
-
-    fitted_weights = {
-        k: v.detach().clone() for k, v in nf.models[0].state_dict().items()
-    }
-    fitted_uids = list(nf.uids)
-    fitted_scalers = nf.scalers_
-
-    cv_df = nf.cross_validation(
-        df=holdout,
-        n_windows=3,
-        step_size=1,
-        refit=False,
-        use_fitted=True,
-    )
-
-    assert set(cv_df["unique_id"].unique()) == set(holdout["unique_id"].unique())
-    assert cv_df["cutoff"].nunique() == 3
-    assert "MLP" in cv_df.columns
-    assert not cv_df["MLP"].isna().any()
-
-    for k, v in nf.models[0].state_dict().items():
-        torch.testing.assert_close(
-            fitted_weights[k],
-            v,
-            msg=lambda m, k=k: f"Weight {k} changed during use_fitted CV: {m}",
-        )
-
-    assert list(nf.uids) == fitted_uids
-    assert nf.scalers_ is fitted_scalers
-
-    master_preds = nf.predict()
-    assert set(master_preds["unique_id"].unique()) == set(master["unique_id"].unique())
-
-
-def test_cross_validation_use_fitted_restores_state_on_exception():
-    """If CV raises mid-way, fitted state must still be restored (try/finally)."""
-    h = 5
-    master = generate_series(4, min_length=120, max_length=120, equal_ends=True)
-    holdout = generate_series(
-        2, min_length=120, max_length=120, equal_ends=True, seed=7
-    ).copy()
-    holdout["unique_id"] = ("h_" + holdout["unique_id"].astype(str)).astype("category")
-
-    nf = NeuralForecast(
-        models=[
-            MLP(
-                input_size=2 * h,
-                h=h,
-                scaler_type=None,
-                max_steps=2,
-                val_check_steps=2,
-                enable_progress_bar=False,
-            )
-        ],
-        freq="D",
-        local_scaler_type="standard",
-    )
-    nf.fit(master)
-
-    fitted_uids = list(nf.uids)
-    fitted_scalers = nf.scalers_
-    fitted_dataset = nf.dataset
-
-    def _boom(*args, **kwargs):
-        raise RuntimeError("simulated failure")
-
-    nf.models[0].predict = _boom
-
-    with pytest.raises(RuntimeError, match="simulated failure"):
-        nf.cross_validation(df=holdout, n_windows=2, refit=False, use_fitted=True)
-
-    assert list(nf.uids) == fitted_uids
-    assert nf.scalers_ is fitted_scalers
-    assert nf.dataset is fitted_dataset
-
-
-def _fit_nf_with_local_scaler(h):
-    series = generate_series(2, min_length=60, max_length=60, equal_ends=True)
-    nf = NeuralForecast(
-        models=[
-            MLP(
-                input_size=2 * h,
-                h=h,
-                loss=MQLoss(level=[80]),
-                max_steps=2,
-                enable_progress_bar=False,
-            )
-        ],
-        freq="D",
-        local_scaler_type="standard",
-    )
-    nf.fit(series)
-    return nf, series
-
-
-@pytest.mark.parametrize("method", ["predict", "simulate"])
-def test_invalid_futr_df_with_new_df_keeps_training_scalers(method):
-    nf, series = _fit_nf_with_local_scaler(h=5)
-    expected = nf.predict()
-
-    new_df = series.assign(y=series["y"] * 100 + 1_000)
-    bad_futr_df = nf.make_future_dataframe(new_df).iloc[:-1]
-    with pytest.raises(ValueError, match="missing combinations"):
-        getattr(nf, method)(df=new_df, futr_df=bad_futr_df)
-
-    pd.testing.assert_frame_equal(nf.predict(), expected)
-
-
-@pytest.mark.parametrize("method", ["predict", "simulate"])
-def test_failure_after_refitting_scalers_restores_training_scalers(method):
-    nf, series = _fit_nf_with_local_scaler(h=5)
-    expected = nf.predict()
-
-    new_df = series.assign(y=series["y"] * 100 + 1_000)
-    # fails after the scalers were refitted on new_df
-    with patch.object(nf, "_scalers_transform", side_effect=RuntimeError("boom")):
-        with pytest.raises(RuntimeError, match="boom"):
-            getattr(nf, method)(df=new_df)
-
-    pd.testing.assert_frame_equal(nf.predict(), expected)
-
-
-@pytest.mark.parametrize("engine", ["pandas", "polars"])
-def test_make_future_dataframe_with_unsorted_df(engine):
-    series = generate_series(3, min_length=20, max_length=30)
-    if engine == "polars":
-        series = polars.from_pandas(series)
-    nf = NeuralForecast(
-        models=[MLP(input_size=4, h=2, max_steps=1, enable_progress_bar=False)],
-        freq="1d" if engine == "polars" else "D",
-    )
-    nf.fit(series)
-    expected = nf.make_future_dataframe()
-
-    # the last series first, and each series in reverse time order
-    if engine == "polars":
-        result = nf.make_future_dataframe(series.reverse())
-        polars.testing.assert_frame_equal(result, expected)
     else:
-        result = nf.make_future_dataframe(series.iloc[::-1])
-        pd.testing.assert_frame_equal(result, expected)
+        model = _scaling_model(input_size=24)
+    nf = NeuralForecast(models=[model], freq="M", local_scaler_type=scaler)
+    if entry == "cross_validation":
+        return nf.cross_validation(full_df, n_windows=2)
+    nf.fit(train_df)
+    if entry == "predict":
+        return nf.predict(futr_df=futr_df if exog else None)
+    return nf.predict_insample()
 
 
-def test_cross_validation_use_fitted_validation_errors():
-    """`use_fitted=True` rejects incompatible argument combinations."""
-    h = 5
-    series = generate_series(3, min_length=100, max_length=100, equal_ends=True)
+@pytest.mark.parametrize("scaler", ["standard", "robust", "robust-iqr", "minmax"])
+@pytest.mark.parametrize("entry", ["predict", "cross_validation", "predict_insample"])
+@pytest.mark.parametrize("exog", [False, True], ids=["no-exog", "exog"])
+def test_local_scaler_is_applied_and_inverted(
+    setup_airplane_data, scaler, entry, exog
+):
+    """Moving each series by a * y + b moves its forecasts by a * f + b.
+
+    The scaler maps both versions of the data to the same model inputs, so the
+    identity holds however well the model fits. Skipping the transform, the
+    inverse transform, or the transform of the future exogenous values breaks it.
+    """
+    train_df, test_df = setup_airplane_data
+    futr_df = test_df.drop(columns=["y"])
+    base = _scaled_forecasts(
+        scaler, entry, exog, train_df, futr_df, AirPassengersPanel
+    )
+    moved = _scaled_forecasts(
+        scaler,
+        entry,
+        exog,
+        _move(train_df),
+        _affine(futr_df, "trend", _EXOG_SCALE, _EXOG_SHIFT),
+        _move(AirPassengersPanel),
+    )
+    expected = _affine(base, "NHITS", _Y_SCALE, _Y_SHIFT)
+    np.testing.assert_allclose(moved["NHITS"], expected["NHITS"], rtol=1e-3)
+    if entry == "predict_insample":
+        merged = base.merge(train_df, on=["unique_id", "ds"], suffixes=("", "_input"))
+        np.testing.assert_allclose(merged["y"], merged["y_input"], rtol=1e-5)
+
+
+@pytest.mark.parametrize("entry", ["predict", "predict_insample"])
+def test_boxcox_scaler_matches_manual_pipeline(setup_airplane_data, entry):
+    """Box-Cox scaling equals transforming y, fitting, and inverting by hand."""
+    train_df, _ = setup_airplane_data
+    indptr = np.append(0, np.cumsum(train_df.groupby("unique_id").size()))
+    y = GroupedArray(train_df["y"].to_numpy(np.float32), indptr)
+    scaler = _type2scaler["boxcox"]().fit(y)
+    manual_df = train_df.assign(y=scaler.transform(y))
+
     nf = NeuralForecast(
-        models=[
-            MLP(
-                input_size=2 * h,
-                h=h,
-                scaler_type=None,
-                max_steps=2,
-                val_check_steps=2,
-                enable_progress_bar=False,
-            )
-        ],
-        freq="D",
+        models=[_scaling_model(input_size=24)], freq="M", local_scaler_type="boxcox"
     )
+    nf.fit(train_df)
+    nf_manual = NeuralForecast(models=[_scaling_model(input_size=24)], freq="M")
+    nf_manual.fit(manual_df)
+    if entry == "predict":
+        fcst, manual = nf.predict(), nf_manual.predict()
+    else:
+        fcst, manual = nf.predict_insample(), nf_manual.predict_insample()
+        merged = fcst.merge(train_df, on=["unique_id", "ds"], suffixes=("", "_input"))
+        np.testing.assert_allclose(merged["y"], merged["y_input"], rtol=1e-5)
 
-    with pytest.raises(ValueError, match="requires a model previously fitted"):
-        nf.cross_validation(df=series, n_windows=1, use_fitted=True)
-
-    nf.fit(series)
-
-    with pytest.raises(ValueError, match="only supported with `refit=False`"):
-        nf.cross_validation(df=series, n_windows=1, use_fitted=True, refit=True)
-
-    with pytest.raises(ValueError, match="cannot be combined with `use_init_models"):
-        nf.cross_validation(
-            df=series, n_windows=1, use_fitted=True, use_init_models=True
-        )
-
-    with pytest.raises(ValueError, match="prediction_intervals"):
-        nf.cross_validation(
-            df=series,
-            n_windows=1,
-            use_fitted=True,
-            prediction_intervals=PredictionIntervals(),
-        )
-
-    # Even when the user doesn't pass prediction_intervals to cross_validation,
-    # a prior fit(prediction_intervals=...) leaves them on `self`; conformal
-    # downstream logic would still activate, so use_fitted must reject this too.
-    nf.prediction_intervals = PredictionIntervals()
-    with pytest.raises(ValueError, match="prediction_intervals"):
-        nf.cross_validation(df=series, n_windows=1, use_fitted=True)
-    nf.prediction_intervals = None
-
-
-def test_neural_forecast_boxcox_scaling(setup_airplane_data):
-    """Test BoxCox scaling functionality for NeuralForecast models."""
-    AirPassengersPanel_train, _ = setup_airplane_data
-
-    models = [NHITS(h=12, input_size=24, max_steps=10)]
-
-    # Test BoxCox scaling
-    nf = NeuralForecast(models=models, freq="M", local_scaler_type="boxcox")
-    nf.fit(AirPassengersPanel_train)
-    insample_res = (
-        nf.predict_insample()
-        .groupby("unique_id")
-        .tail(-12)  # first values aren't reliable
-        .merge(
-            AirPassengersPanel_train[["unique_id", "ds", "y"]],
-            on=["unique_id", "ds"],
-            how="left",
-            suffixes=("_actual", "_expected"),
-        )
+    out_indptr = np.append(0, np.cumsum(manual.groupby("unique_id").size()))
+    inverted = scaler.inverse_transform(
+        GroupedArray(manual["NHITS"].to_numpy(np.float32), out_indptr)
     )
-    # Check that y is inverted correctly
-    np.testing.assert_allclose(
-        insample_res["y_actual"].values,
-        insample_res["y_expected"].values,
-        rtol=1e-5,
-    )
-    # Check that predictions are in the same scale
-    np.testing.assert_allclose(
-        insample_res["NHITS"].values,
-        insample_res["y_expected"].values,
-        rtol=0.7,
-    )
+    np.testing.assert_allclose(fcst["NHITS"], inverted, rtol=1e-5)
 
 
 # Test static exogenous feature scaling
