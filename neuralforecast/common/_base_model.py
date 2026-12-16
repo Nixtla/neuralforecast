@@ -1247,6 +1247,10 @@ class BaseModel(pl.LightningModule, metaclass=_RNGIsolatedMeta):
             f.write(self.serialize())
 
     @classmethod
+    def _upgrade_hparams(cls, hparams):
+        """Update hyperparameters saved by an older version before rebuilding."""
+
+    @classmethod
     def load(cls, path, allow_pickle=False, trust_remote=False, **kwargs):
         """Load a model from a checkpoint.
 
@@ -1314,6 +1318,7 @@ class BaseModel(pl.LightningModule, metaclass=_RNGIsolatedMeta):
         dropped = _drop_unrestorable_kwargs(cls, hparams)
         if dropped:
             warnings.warn(_ignoring_runtime_settings(path, dropped), UserWarning, 4)
+        cls._upgrade_hparams(hparams)
         hparams.update(overrides)
         with _disable_torch_init():
             model = cls(**hparams)
@@ -1353,6 +1358,7 @@ class BaseModel(pl.LightningModule, metaclass=_RNGIsolatedMeta):
         dropped = _drop_unrestorable_kwargs(cls, hparams)
         if dropped:
             warnings.warn(_ignoring_runtime_settings(path, dropped), UserWarning, 3)
+        cls._upgrade_hparams(hparams)
         hparams.update(overrides)
 
         with _disable_torch_init():
@@ -1375,6 +1381,18 @@ class BaseModel(pl.LightningModule, metaclass=_RNGIsolatedMeta):
                 cutoff = -self.val_size - self.test_size
                 temporal = temporal[:, :, :cutoff]
 
+            # Batches are only padded to their longest series. Without start
+            # padding, a shorter series could still start windows inside the
+            # zeros up to the dataset's longest series. Only the last
+            # input_size - 1 of those zeros can hold a valid window, so restore
+            # that much and keep the same windows as with full-width padding.
+            if not self.start_padding_enabled and "max_size" in batch:
+                extra = min(
+                    batch["max_size"] - batch["temporal"].shape[-1],
+                    self.input_size - 1,
+                )
+                if extra > 0:
+                    temporal = torch.nn.functional.pad(temporal, (extra, 0))
             temporal = self.padder_train(temporal)
 
             if temporal.shape[-1] < window_size:
