@@ -513,6 +513,299 @@ def test_local_scaler_is_applied_and_inverted(
         np.testing.assert_allclose(merged["y"], merged["y_input"], rtol=1e-5)
 
 
+def test_local_scaler_refits_on_transfer_learning():
+    """Local scalers must be refit on new data when predict(df=...) is called.
+
+    Regression test: previously, predict(df=new_df) reused scalers fitted on
+    training data, producing wrong statistics for shifted series.
+    """
+    series = generate_series(10, min_length=100, max_length=200, equal_ends=True)
+    h = 7
+    valid = series.groupby("unique_id", observed=True).tail(h)
+    train = series.drop(valid.index)
+
+    # Shift all values by a large constant to simulate a different distribution
+    train2 = train.copy()
+    train2["y"] += 1000
+    valid2 = valid.copy()
+    valid2["y"] += 1000
+
+    nf = NeuralForecast(
+        models=[LSTM(input_size=2 * h, h=h, scaler_type=None, max_steps=10, val_check_steps=10, enable_progress_bar=False)],
+        freq="D",
+        local_scaler_type="standard",
+    )
+    nf.fit(train)
+
+    preds = nf.predict()
+    preds2 = nf.predict(df=train2)
+
+    def rmse(fcsts, actual):
+        merged = fcsts.merge(actual[["unique_id", "ds", "y"]], on=["unique_id", "ds"])
+        return np.sqrt(((merged["LSTM"] - merged["y"]) ** 2).mean())
+
+    error1 = rmse(preds, valid)
+    error2 = rmse(preds2, valid2)
+
+    # Both errors should be in the same ballpark — if scalers weren't refit,
+    # error2 would be ~1000x larger than error1.
+    assert error2 < error1 * 10, (
+        f"predict(df=shifted_data) error ({error2:.2f}) is much larger than "
+        f"predict() error ({error1:.2f}), suggesting scalers were not refit."
+    )
+
+    # Calling predict() afterwards should still use the original training scalers
+    preds_again = nf.predict()
+    np.testing.assert_array_equal(
+        preds["LSTM"].values,
+        preds_again["LSTM"].values,
+        err_msg="predict() after predict(df=...) should return the same results as before.",
+    )
+
+
+def test_use_init_models_emits_warning():
+    """Calling fit with use_init_models=True on an already-fitted model warns."""
+    h = 5
+    series = generate_series(3, min_length=100, max_length=100, equal_ends=True)
+    nf = NeuralForecast(
+        models=[
+            MLP(
+                input_size=2 * h,
+                h=h,
+                scaler_type=None,
+                max_steps=2,
+                val_check_steps=2,
+                enable_progress_bar=False,
+            )
+        ],
+        freq="D",
+    )
+    nf.fit(series)
+    with pytest.warns(UserWarning, match="Deleting previously fitted models"):
+        nf.fit(series, use_init_models=True)
+
+
+def test_cross_validation_use_fitted_transfer_learning():
+    """`cross_validation(use_fitted=True)` reuses fitted weights and refits scalers.
+
+    `cross_validation(refit=False)` always retrained the model on the holdout dataset, 
+    and `local_scaler_type` raised a series-count mismatch when the holdout had a different
+    number of series than the training set.
+    """
+    h = 5
+    master = generate_series(5, min_length=200, max_length=200, equal_ends=True)
+    holdout = generate_series(
+        3, min_length=200, max_length=200, equal_ends=True, seed=42
+    ).copy()
+    holdout["unique_id"] = ("h_" + holdout["unique_id"].astype(str)).astype("category")
+    holdout["y"] = holdout["y"] + 1000.0
+
+    nf = NeuralForecast(
+        models=[
+            MLP(
+                input_size=2 * h,
+                h=h,
+                scaler_type=None,
+                max_steps=5,
+                val_check_steps=5,
+                enable_progress_bar=False,
+            )
+        ],
+        freq="D",
+        local_scaler_type="standard",
+    )
+    nf.fit(master)
+
+    fitted_weights = {
+        k: v.detach().clone() for k, v in nf.models[0].state_dict().items()
+    }
+    fitted_uids = list(nf.uids)
+    fitted_scalers = nf.scalers_
+
+    cv_df = nf.cross_validation(
+        df=holdout,
+        n_windows=3,
+        step_size=1,
+        refit=False,
+        use_fitted=True,
+    )
+
+    assert set(cv_df["unique_id"].unique()) == set(holdout["unique_id"].unique())
+    assert cv_df["cutoff"].nunique() == 3
+    assert "MLP" in cv_df.columns
+    assert not cv_df["MLP"].isna().any()
+
+    for k, v in nf.models[0].state_dict().items():
+        torch.testing.assert_close(
+            fitted_weights[k],
+            v,
+            msg=lambda m, k=k: f"Weight {k} changed during use_fitted CV: {m}",
+        )
+
+    assert list(nf.uids) == fitted_uids
+    assert nf.scalers_ is fitted_scalers
+
+    master_preds = nf.predict()
+    assert set(master_preds["unique_id"].unique()) == set(master["unique_id"].unique())
+
+
+def test_cross_validation_use_fitted_restores_state_on_exception():
+    """If CV raises mid-way, fitted state must still be restored (try/finally)."""
+    h = 5
+    master = generate_series(4, min_length=120, max_length=120, equal_ends=True)
+    holdout = generate_series(
+        2, min_length=120, max_length=120, equal_ends=True, seed=7
+    ).copy()
+    holdout["unique_id"] = ("h_" + holdout["unique_id"].astype(str)).astype("category")
+
+    nf = NeuralForecast(
+        models=[
+            MLP(
+                input_size=2 * h,
+                h=h,
+                scaler_type=None,
+                max_steps=2,
+                val_check_steps=2,
+                enable_progress_bar=False,
+            )
+        ],
+        freq="D",
+        local_scaler_type="standard",
+    )
+    nf.fit(master)
+
+    fitted_uids = list(nf.uids)
+    fitted_scalers = nf.scalers_
+    fitted_dataset = nf.dataset
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("simulated failure")
+
+    nf.models[0].predict = _boom
+
+    with pytest.raises(RuntimeError, match="simulated failure"):
+        nf.cross_validation(df=holdout, n_windows=2, refit=False, use_fitted=True)
+
+    assert list(nf.uids) == fitted_uids
+    assert nf.scalers_ is fitted_scalers
+    assert nf.dataset is fitted_dataset
+
+
+def _fit_nf_with_local_scaler(h):
+    series = generate_series(2, min_length=60, max_length=60, equal_ends=True)
+    nf = NeuralForecast(
+        models=[
+            MLP(
+                input_size=2 * h,
+                h=h,
+                loss=MQLoss(level=[80]),
+                max_steps=2,
+                enable_progress_bar=False,
+            )
+        ],
+        freq="D",
+        local_scaler_type="standard",
+    )
+    nf.fit(series)
+    return nf, series
+
+
+@pytest.mark.parametrize("method", ["predict", "simulate"])
+def test_invalid_futr_df_with_new_df_keeps_training_scalers(method):
+    nf, series = _fit_nf_with_local_scaler(h=5)
+    expected = nf.predict()
+
+    new_df = series.assign(y=series["y"] * 100 + 1_000)
+    bad_futr_df = nf.make_future_dataframe(new_df).iloc[:-1]
+    with pytest.raises(ValueError, match="missing combinations"):
+        getattr(nf, method)(df=new_df, futr_df=bad_futr_df)
+
+    pd.testing.assert_frame_equal(nf.predict(), expected)
+
+
+@pytest.mark.parametrize("method", ["predict", "simulate"])
+def test_failure_after_refitting_scalers_restores_training_scalers(method):
+    nf, series = _fit_nf_with_local_scaler(h=5)
+    expected = nf.predict()
+
+    new_df = series.assign(y=series["y"] * 100 + 1_000)
+    # fails after the scalers were refitted on new_df
+    with patch.object(nf, "_scalers_transform", side_effect=RuntimeError("boom")):
+        with pytest.raises(RuntimeError, match="boom"):
+            getattr(nf, method)(df=new_df)
+
+    pd.testing.assert_frame_equal(nf.predict(), expected)
+
+
+@pytest.mark.parametrize("engine", ["pandas", "polars"])
+def test_make_future_dataframe_with_unsorted_df(engine):
+    series = generate_series(3, min_length=20, max_length=30)
+    if engine == "polars":
+        series = polars.from_pandas(series)
+    nf = NeuralForecast(
+        models=[MLP(input_size=4, h=2, max_steps=1, enable_progress_bar=False)],
+        freq="1d" if engine == "polars" else "D",
+    )
+    nf.fit(series)
+    expected = nf.make_future_dataframe()
+
+    # the last series first, and each series in reverse time order
+    if engine == "polars":
+        result = nf.make_future_dataframe(series.reverse())
+        polars.testing.assert_frame_equal(result, expected)
+    else:
+        result = nf.make_future_dataframe(series.iloc[::-1])
+        pd.testing.assert_frame_equal(result, expected)
+
+
+def test_cross_validation_use_fitted_validation_errors():
+    """`use_fitted=True` rejects incompatible argument combinations."""
+    h = 5
+    series = generate_series(3, min_length=100, max_length=100, equal_ends=True)
+    nf = NeuralForecast(
+        models=[
+            MLP(
+                input_size=2 * h,
+                h=h,
+                scaler_type=None,
+                max_steps=2,
+                val_check_steps=2,
+                enable_progress_bar=False,
+            )
+        ],
+        freq="D",
+    )
+
+    with pytest.raises(ValueError, match="requires a model previously fitted"):
+        nf.cross_validation(df=series, n_windows=1, use_fitted=True)
+
+    nf.fit(series)
+
+    with pytest.raises(ValueError, match="only supported with `refit=False`"):
+        nf.cross_validation(df=series, n_windows=1, use_fitted=True, refit=True)
+
+    with pytest.raises(ValueError, match="cannot be combined with `use_init_models"):
+        nf.cross_validation(
+            df=series, n_windows=1, use_fitted=True, use_init_models=True
+        )
+
+    with pytest.raises(ValueError, match="prediction_intervals"):
+        nf.cross_validation(
+            df=series,
+            n_windows=1,
+            use_fitted=True,
+            prediction_intervals=PredictionIntervals(),
+        )
+
+    # Even when the user doesn't pass prediction_intervals to cross_validation,
+    # a prior fit(prediction_intervals=...) leaves them on `self`; conformal
+    # downstream logic would still activate, so use_fitted must reject this too.
+    nf.prediction_intervals = PredictionIntervals()
+    with pytest.raises(ValueError, match="prediction_intervals"):
+        nf.cross_validation(df=series, n_windows=1, use_fitted=True)
+    nf.prediction_intervals = None
+
+
 @pytest.mark.parametrize("entry", ["predict", "predict_insample"])
 def test_boxcox_scaler_matches_manual_pipeline(setup_airplane_data, entry):
     """Box-Cox scaling equals transforming y, fitting, and inverting by hand."""
