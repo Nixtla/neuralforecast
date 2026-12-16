@@ -95,6 +95,7 @@ NBEATSx(
     lr_scheduler=None,
     lr_scheduler_kwargs=None,
     dataloader_kwargs=None,
+    _legacy_block_mlp=False,
     **trainer_kwargs
 )
 ```
@@ -126,7 +127,7 @@ Name | Type | Description | Default
 `n_polynomials` | <code>[int](#int)</code> | Number of polynomial terms for TrendBasis [1,t,...,t^n_poly]. Note that it will only be used if 'trend' is in `stack_types`. | <code>2</code>
 `stack_types` | <code>[List](#List)\[[str](#str)\]</code> | List of stack types. Subset from ['seasonality', 'trend', 'identity', 'exogenous']. | <code>['identity', 'trend', 'seasonality']</code>
 `n_blocks` | <code>[List](#List)\[[int](#int)\]</code> | Number of blocks for each stack. Note that len(n_blocks) = len(stack_types). | <code>[1, 1, 1]</code>
-`mlp_units` | <code>[List](#List)\[[List](#List)\[[int](#int)\]\]</code> | Structure of hidden layers for each stack type. Each internal list should contain the number of units of each hidden layer. Note that len(n_hidden) = len(stack_types). | <code>3 * \[[512, 512]\]</code>
+`mlp_units` | <code>[List](#List)\[[List](#List)\[[int](#int)\]\]</code> | Structure of hidden layers for each stack type. Each internal list should contain the number of units of each hidden layer. Note that len(n_hidden) = len(stack_types). The first hidden layer reads the block input, so `mlp_units[0][0]` is not used. | <code>3 * \[[512, 512]\]</code>
 `dropout_prob_theta` | <code>[float](#float)</code> | Float between (0, 1). Dropout for N-BEATS basis. | <code>0.0</code>
 `activation` | <code>[str](#str)</code> | activation from ['ReLU', 'Softplus', 'Tanh', 'SELU', 'LeakyReLU', 'PReLU', 'Sigmoid']. | <code>'ReLU'</code>
 `loss` | <code>PyTorch module</code> | instantiated train loss class from [losses collection](./losses.pytorch.html). | <code>[MAE](#neuralforecast.losses.pytorch.MAE)()</code>

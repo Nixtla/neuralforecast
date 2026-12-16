@@ -76,6 +76,7 @@ NBEATS(
     lr_scheduler=None,
     lr_scheduler_kwargs=None,
     dataloader_kwargs=None,
+    _legacy_block_mlp=False,
     **trainer_kwargs
 )
 ```
@@ -100,7 +101,7 @@ and trend basis well-suited for most forecasting tasks.
 `n_basis`: int, the degree of the basis function for the trend stack. Note that it will only be used if a trend stack is used.
 `stack_types`: List[str], List of stack types. Subset from ['seasonality', 'trend', 'identity'].
 `n_blocks`: List[int], Number of blocks for each stack. Note that len(n_blocks) = len(stack_types).
-`mlp_units`: List\[List[int]\], Structure of hidden layers for each stack type. Each internal list should contain the number of units of each hidden layer. Note that len(n_hidden) = len(stack_types).
+`mlp_units`: List\[List[int]\], Structure of hidden layers for each stack type. Each internal list should contain the number of units of each hidden layer. Note that len(n_hidden) = len(stack_types). The first hidden layer reads the block input, so `mlp_units[0][0]` is not used.
 `dropout_prob_theta`: float, Float between (0, 1). Dropout for N-BEATS basis.
 `activation`: str, activation from ['ReLU', 'Softplus', 'Tanh', 'SELU', 'LeakyReLU', 'PReLU', 'Sigmoid'].
 `shared_weights`: bool, If True, all blocks within each stack will share parameters.

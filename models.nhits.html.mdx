@@ -100,6 +100,7 @@ NHITS(
     lr_scheduler=None,
     lr_scheduler_kwargs=None,
     dataloader_kwargs=None,
+    _legacy_block_mlp=False,
     **trainer_kwargs
 )
 ```
@@ -128,7 +129,7 @@ Name | Type | Description | Default
 `exclude_insample_y` | <code>[bool](#bool)</code> | the model skips the autoregressive features y[t-input_size:t] if True. | <code>False</code>
 `stack_types` | <code>[List](#List)\[[str](#str)\]</code> | stacks list in the form N * ['identity'], to be deprecated in favor of `n_stacks`. Note that len(stack_types)=len(n_freq_downsample)=len(n_pool_kernel_size). | <code>['identity', 'identity', 'identity']</code>
 `n_blocks` | <code>[List](#List)\[[int](#int)\]</code> | Number of blocks for each stack. Note that len(n_blocks) = len(stack_types). | <code>[1, 1, 1]</code>
-`mlp_units` | <code>[List](#List)\[[List](#List)\[[int](#int)\]\]</code> | Structure of hidden layers for each stack type. Each internal list should contain the number of units of each hidden layer. Note that len(n_hidden) = len(stack_types). | <code>3 * \[[512, 512]\]</code>
+`mlp_units` | <code>[List](#List)\[[List](#List)\[[int](#int)\]\]</code> | Structure of hidden layers for each stack type. Each internal list should contain the number of units of each hidden layer. Note that len(n_hidden) = len(stack_types). The first hidden layer reads the block input, so `mlp_units[0][0]` is not used. | <code>3 * \[[512, 512]\]</code>
 `n_pool_kernel_size` | <code>[List](#List)\[[int](#int)\]</code> | list with the size of the windows to take a max/avg over. Note that len(stack_types)=len(n_freq_downsample)=len(n_pool_kernel_size). | <code>[2, 2, 1]</code>
 `n_freq_downsample` | <code>[List](#List)\[[int](#int)\]</code> | list with the stack's coefficients (inverse expressivity ratios). Note that len(stack_types)=len(n_freq_downsample)=len(n_pool_kernel_size). | <code>[4, 2, 1]</code>
 `pooling_mode` | <code>[str](#str)</code> | input pooling module from ['MaxPool1d', 'AvgPool1d']. | <code>'MaxPool1d'</code>
