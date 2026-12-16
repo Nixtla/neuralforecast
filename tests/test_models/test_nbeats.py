@@ -8,7 +8,7 @@ from neuralforecast.tsdataset import TimeSeriesDataset
 from neuralforecast.utils import AirPassengersDF as Y_df
 
 from .test_helpers import (
-    assert_drop_redundant_linear,
+    assert_reference_block_mlp,
     assert_prelu_slopes_are_independent,
     check_args,
 )
@@ -109,5 +109,5 @@ def test_nbeats_prelu_slopes_are_independent():
         assert_prelu_slopes_are_independent(block.layers)
 
 
-def test_nbeats_drop_redundant_linear(tmp_path):
-    assert_drop_redundant_linear(NBEATS, tmp_path)
+def test_nbeats_reference_block_mlp(tmp_path):
+    assert_reference_block_mlp(NBEATS, tmp_path)

@@ -58,26 +58,9 @@ def assert_prelu_slopes_are_independent(layers):
     assert len({w.grad.item() for w in slopes}) == len(slopes)
 
 
-def assert_drop_redundant_linear(model_cls, tmp_path):
-    """`drop_redundant_linear` is opt-in and old checkpoints still load as before."""
+def assert_reference_block_mlp(model_cls, tmp_path):
+    """Blocks match the reference MLP, and older checkpoints keep their layout."""
     kwargs = dict(h=4, input_size=8, mlp_units=[[16, 8], [8, 8]], max_steps=1)
-    legacy = model_cls(**kwargs)
-    model = model_cls(**kwargs, drop_redundant_linear=True)
-
-    removed = 0
-    for old_block, new_block in zip(legacy.blocks, model.blocks):
-        old, new = old_block.layers, new_block.layers
-        # default keeps two Linears back to back
-        assert isinstance(old[0], nn.Linear) and isinstance(old[1], nn.Linear)
-        assert isinstance(new[0], nn.Linear) and not isinstance(new[1], nn.Linear)
-        assert (new[0].in_features, new[0].out_features) == (old[0].in_features, 8)
-        assert len(new) == len(old) - 1
-        n_in = old[0].in_features
-        removed += (n_in * 16 + 16) + (16 * 8 + 8) - (n_in * 8 + 8)
-    n_legacy = sum(p.numel() for p in legacy.parameters())
-    n_new = sum(p.numel() for p in model.parameters())
-    assert n_legacy - n_new == removed
-
     batch = dict(
         insample_y=torch.randn(3, 8, 1),
         insample_mask=torch.ones(3, 8, 1),
@@ -85,11 +68,29 @@ def assert_drop_redundant_linear(model_cls, tmp_path):
         hist_exog=None,
         stat_exog=None,
     )
-    # A checkpoint saved before the flag existed has no entry for it.
-    del legacy.hparams["drop_redundant_linear"]
+
+    model = model_cls(**kwargs)
+    for block in model.blocks:
+        layers = list(block.layers)
+        n_in = layers[0].in_features
+        linears = [m for m in layers if isinstance(m, nn.Linear)]
+        # two hidden layers and the theta projection; the first reads the input
+        assert [(m.in_features, m.out_features) for m in linears[:2]] == [
+            (n_in, 8),
+            (8, 8),
+        ]
+        assert len(linears) == 3
+        for before, after in zip(layers, layers[1:]):
+            assert not (isinstance(before, nn.Linear) and isinstance(after, nn.Linear))
+
+    # A checkpoint saved before this layout has no marker for it.
+    legacy = model_cls(**kwargs, _legacy_block_mlp=True)
+    for block in legacy.blocks:
+        assert isinstance(block.layers[0], nn.Linear)
+        assert isinstance(block.layers[1], nn.Linear)
+    del legacy.hparams["_legacy_block_mlp"]
     legacy.save(tmp_path / "old.ckpt")
     loaded = model_cls.load(tmp_path / "old.ckpt")
-    assert loaded.hparams["drop_redundant_linear"] is False
     torch.testing.assert_close(loaded.state_dict(), legacy.state_dict())
     legacy.eval()
     loaded.eval()
@@ -99,3 +100,7 @@ def assert_drop_redundant_linear(model_cls, tmp_path):
     model.save(tmp_path / "new.ckpt")
     loaded = model_cls.load(tmp_path / "new.ckpt")
     torch.testing.assert_close(loaded.state_dict(), model.state_dict())
+    model.eval()
+    loaded.eval()
+    with torch.no_grad():
+        torch.testing.assert_close(loaded(batch), model(batch))

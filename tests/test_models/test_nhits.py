@@ -7,7 +7,7 @@ from neuralforecast.common._model_checks import check_model
 from neuralforecast.models.nhits import _IdentityBasis
 
 from .test_helpers import (
-    assert_drop_redundant_linear,
+    assert_reference_block_mlp,
     assert_prelu_slopes_are_independent,
     check_args,
 )
@@ -76,5 +76,5 @@ def test_identity_basis_cubic_interpolates_one_row(monkeypatch):
     torch.testing.assert_close(backcast, theta[:, :backcast_size])
 
 
-def test_nhits_drop_redundant_linear(tmp_path):
-    assert_drop_redundant_linear(NHITS, tmp_path)
+def test_nhits_reference_block_mlp(tmp_path):
+    assert_reference_block_mlp(NHITS, tmp_path)

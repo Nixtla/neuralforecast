@@ -1191,6 +1191,10 @@ class BaseModel(pl.LightningModule):
             f.write(self.serialize())
 
     @classmethod
+    def _upgrade_hparams(cls, hparams):
+        """Update hyperparameters saved by an older version before rebuilding."""
+
+    @classmethod
     def load(cls, path, allow_pickle=False, trust_remote=False, **kwargs):
         """Load a model from a checkpoint.
 
@@ -1258,6 +1262,7 @@ class BaseModel(pl.LightningModule):
         dropped = _drop_unrestorable_kwargs(cls, hparams)
         if dropped:
             warnings.warn(_ignoring_runtime_settings(path, dropped), UserWarning, 4)
+        cls._upgrade_hparams(hparams)
         hparams.update(overrides)
         with _disable_torch_init():
             model = cls(**hparams)
@@ -1297,6 +1302,7 @@ class BaseModel(pl.LightningModule):
         dropped = _drop_unrestorable_kwargs(cls, hparams)
         if dropped:
             warnings.warn(_ignoring_runtime_settings(path, dropped), UserWarning, 3)
+        cls._upgrade_hparams(hparams)
         hparams.update(overrides)
 
         with _disable_torch_init():

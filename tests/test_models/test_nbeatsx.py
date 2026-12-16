@@ -3,7 +3,7 @@ from neuralforecast.common._base_auto import MockTrial
 from neuralforecast.common._model_checks import check_model
 
 from .test_helpers import (
-    assert_drop_redundant_linear,
+    assert_reference_block_mlp,
     assert_prelu_slopes_are_independent,
     check_args,
 )
@@ -45,5 +45,5 @@ def test_nbeatsx_prelu_slopes_are_independent():
         assert_prelu_slopes_are_independent(block.layers)
 
 
-def test_nbeatsx_drop_redundant_linear(tmp_path):
-    assert_drop_redundant_linear(NBEATSx, tmp_path)
+def test_nbeatsx_reference_block_mlp(tmp_path):
+    assert_reference_block_mlp(NBEATSx, tmp_path)
