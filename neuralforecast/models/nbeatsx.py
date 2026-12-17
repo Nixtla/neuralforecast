@@ -183,6 +183,7 @@ class NBEATSBlock(nn.Module):
         basis: nn.Module,
         dropout_prob: float,
         activation: str,
+        legacy_block_mlp: bool = False,
     ):
         """ """
         super().__init__()
@@ -207,9 +208,19 @@ class NBEATSBlock(nn.Module):
             + stat_input_size
         )
 
-        hidden_layers = [
-            nn.Linear(in_features=input_size, out_features=mlp_units[0][0])
-        ]
+        if legacy_block_mlp:
+            # Layout of checkpoints saved before the block MLP matched the
+            # reference implementation: an extra input Linear with no
+            # activation after it.
+            hidden_layers = [
+                nn.Linear(in_features=input_size, out_features=mlp_units[0][0])
+            ]
+        else:
+            # As in the reference implementation, the first hidden layer reads
+            # the block input and every hidden Linear is followed by the
+            # activation.
+            mlp_units = [[input_size, mlp_units[0][1]], *mlp_units[1:]]
+            hidden_layers = []
         for layer in mlp_units:
             hidden_layers.append(nn.Linear(in_features=layer[0], out_features=layer[1]))
             hidden_layers.append(getattr(nn, activation)())
@@ -304,7 +315,7 @@ class NBEATSx(BaseModel):
         n_polynomials (int): Number of polynomial terms for TrendBasis [1,t,...,t^n_poly]. Note that it will only be used if 'trend' is in `stack_types`.
         stack_types (List[str]): List of stack types. Subset from ['seasonality', 'trend', 'identity', 'exogenous'].
         n_blocks (List[int]): Number of blocks for each stack. Note that len(n_blocks) = len(stack_types).
-        mlp_units (List[List[int]]): Structure of hidden layers for each stack type. Each internal list should contain the number of units of each hidden layer. Note that len(n_hidden) = len(stack_types).
+        mlp_units (List[List[int]]): Structure of hidden layers for each stack type. Each internal list should contain the number of units of each hidden layer. Note that len(n_hidden) = len(stack_types). The first hidden layer reads the block input, so `mlp_units[0][0]` is not used.
         dropout_prob_theta (float): Float between (0, 1). Dropout for N-BEATS basis.
         activation (str): activation from ['ReLU', 'Softplus', 'Tanh', 'SELU', 'LeakyReLU', 'PReLU', 'Sigmoid'].
         loss (PyTorch module): instantiated train loss class from [losses collection](./losses.pytorch.html).
@@ -390,6 +401,7 @@ class NBEATSx(BaseModel):
         lr_scheduler=None,
         lr_scheduler_kwargs=None,
         dataloader_kwargs=None,
+        _legacy_block_mlp: bool = False,
         **trainer_kwargs,
     ):
         # Protect horizon collapsed seasonality and trend NBEATSx-i basis
@@ -449,10 +461,17 @@ class NBEATSx(BaseModel):
             dropout_prob_theta=dropout_prob_theta,
             activation=activation,
             shared_weights=shared_weights,
+            legacy_block_mlp=_legacy_block_mlp,
             n_polynomials=n_polynomials,
             n_harmonics=n_harmonics,
         )
         self.blocks = torch.nn.ModuleList(blocks)
+
+    @classmethod
+    def _upgrade_hparams(cls, hparams):
+        # Checkpoints saved before the block MLP matched the reference
+        # implementation have no `_legacy_block_mlp` and need the old layout.
+        hparams.setdefault("_legacy_block_mlp", True)
 
     def create_stack(
         self,
@@ -469,6 +488,7 @@ class NBEATSx(BaseModel):
         futr_input_size,
         hist_input_size,
         stat_input_size,
+        legacy_block_mlp=False,
     ):
         block_list = []
         for i in range(len(stack_types)):
@@ -528,6 +548,7 @@ class NBEATSx(BaseModel):
                         basis=basis,
                         dropout_prob=dropout_prob_theta,
                         activation=activation,
+                        legacy_block_mlp=legacy_block_mlp,
                     )
 
                 # Select type of evaluation and apply it to all layers of block
