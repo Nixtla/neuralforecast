@@ -2,6 +2,7 @@ __all__ = ["DistributedConfig", "BaseModel"]
 
 
 import codecs
+import functools
 import inspect
 import io
 import json
@@ -356,7 +357,62 @@ def _check_model_class(model_class, cls, path):
     )
 
 
-class BaseModel(pl.LightningModule):
+@contextmanager
+def _preserve_rng_state():
+    """Save the process-wide RNG state and restore it on exit.
+
+    Covers Python's ``random``, NumPy's legacy global generator and PyTorch's CPU
+    generator, plus the CUDA generators when CUDA has already been initialized
+    (asking for their state otherwise would initialize CUDA as a side effect).
+    The seeding done inside the block is therefore invisible to the caller.
+    """
+    py_state = random.getstate()
+    np_state = np.random.get_state()
+    torch_state = torch.get_rng_state()
+    cuda_states = (
+        torch.cuda.get_rng_state_all() if torch.cuda.is_initialized() else None
+    )
+    try:
+        yield
+    finally:
+        random.setstate(py_state)
+        np.random.set_state(np_state)
+        torch.set_rng_state(torch_state)
+        if cuda_states is not None:
+            torch.cuda.set_rng_state_all(cuda_states)
+
+
+def _restores_rng_state(method):
+    """Run ``method`` without leaking its seeding into the caller's RNG state."""
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with _preserve_rng_state():
+            return method(self, *args, **kwargs)
+
+    return wrapper
+
+
+class _RNGIsolatedMeta(type):
+    """Keep model construction from reseeding the caller's global RNGs.
+
+    ``BaseModel.__init__`` seeds Python, NumPy and PyTorch with ``random_seed`` so
+    that the weights created by the subclass ``__init__`` are reproducible. That
+    seeding used to stay in effect after the constructor returned, so building or
+    loading a model silently replaced whatever seed the calling program had set.
+    Wrapping the whole instantiation (base and subclass ``__init__``) keeps the
+    weights a function of ``random_seed`` and hands the RNG state back untouched.
+    """
+
+    def __call__(cls, *args, **kwargs):
+        # No zero-argument ``super()`` here: it would add a ``__class__`` cell to
+        # this frame, which Lightning's ``save_hyperparameters`` frame walk takes
+        # for an ``__init__`` frame.
+        with _preserve_rng_state():
+            return type.__call__(cls, *args, **kwargs)
+
+
+class BaseModel(pl.LightningModule, metaclass=_RNGIsolatedMeta):
     EXOGENOUS_FUTR = True  # If the model can handle future exogenous variables
     EXOGENOUS_HIST = True  # If the model can handle historical exogenous variables
     EXOGENOUS_STAT = True  # If the model can handle static exogenous variables
@@ -1191,6 +1247,10 @@ class BaseModel(pl.LightningModule):
             f.write(self.serialize())
 
     @classmethod
+    def _upgrade_hparams(cls, hparams):
+        """Update hyperparameters saved by an older version before rebuilding."""
+
+    @classmethod
     def load(cls, path, allow_pickle=False, trust_remote=False, **kwargs):
         """Load a model from a checkpoint.
 
@@ -1258,6 +1318,7 @@ class BaseModel(pl.LightningModule):
         dropped = _drop_unrestorable_kwargs(cls, hparams)
         if dropped:
             warnings.warn(_ignoring_runtime_settings(path, dropped), UserWarning, 4)
+        cls._upgrade_hparams(hparams)
         hparams.update(overrides)
         with _disable_torch_init():
             model = cls(**hparams)
@@ -1297,6 +1358,7 @@ class BaseModel(pl.LightningModule):
         dropped = _drop_unrestorable_kwargs(cls, hparams)
         if dropped:
             warnings.warn(_ignoring_runtime_settings(path, dropped), UserWarning, 3)
+        cls._upgrade_hparams(hparams)
         hparams.update(overrides)
 
         with _disable_torch_init():
@@ -1319,6 +1381,18 @@ class BaseModel(pl.LightningModule):
                 cutoff = -self.val_size - self.test_size
                 temporal = temporal[:, :, :cutoff]
 
+            # Batches are only padded to their longest series. Without start
+            # padding, a shorter series could still start windows inside the
+            # zeros up to the dataset's longest series. Only the last
+            # input_size - 1 of those zeros can hold a valid window, so restore
+            # that much and keep the same windows as with full-width padding.
+            if not self.start_padding_enabled and "max_size" in batch:
+                extra = min(
+                    batch["max_size"] - batch["temporal"].shape[-1],
+                    self.input_size - 1,
+                )
+                if extra > 0:
+                    temporal = torch.nn.functional.pad(temporal, (extra, 0))
             temporal = self.padder_train(temporal)
 
             if temporal.shape[-1] < window_size:
@@ -2714,6 +2788,7 @@ class BaseModel(pl.LightningModule):
             pred_trainer_kwargs["strategy"] = "auto"
         return pred_trainer_kwargs
 
+    @_restores_rng_state
     def predict(
         self,
         dataset,
@@ -3017,6 +3092,7 @@ class BaseModel(pl.LightningModule):
             method=method,
         )  # (n_series, n_paths, H)
 
+    @_restores_rng_state
     def decompose(
         self,
         dataset,
