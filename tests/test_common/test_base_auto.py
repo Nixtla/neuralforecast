@@ -1,4 +1,5 @@
 import logging
+import os
 import warnings
 from unittest.mock import patch
 
@@ -253,6 +254,20 @@ def test_ray_resource_changing_scheduler_runs_without_actor_reuse(setup_module):
     )
     assert auto.ray_options.reuse_actors is False
     auto.fit(dataset=dataset)
+
+
+def test_ray_workers_do_not_rerun_uv_run():
+    # conftest.py must set the variable before anything imports Ray, because
+    # Ray reads it once at import time (#1680). A caller's explicit value wins.
+    from ray._private import ray_constants
+
+    key = "RAY_ENABLE_UV_RUN_RUNTIME_ENV"
+    assert key in os.environ
+    assert ray_constants.RAY_ENABLE_UV_RUN_RUNTIME_ENV is ray_constants.env_bool(
+        key, True
+    )
+    if os.environ[key] == "0":
+        assert ray_constants.RAY_ENABLE_UV_RUN_RUNTIME_ENV is False
 
 
 def test_validation_default(setup_config):
