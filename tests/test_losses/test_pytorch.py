@@ -29,6 +29,38 @@ from neuralforecast.losses.pytorch import (
 )
 
 
+def test_normal_quantiles_match_reference_distribution():
+    loc = (torch.arange(8, dtype=torch.float32).reshape(2, 2, 2) - 3).requires_grad_()
+    scale = torch.linspace(0.5, 2.0, steps=8).reshape(2, 2, 2).requires_grad_()
+    loss = DistributionLoss("Normal", quantiles=[0, 0.15, 0.5, 0.8, 1])
+
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(7)
+        samples, sample_mean, quantiles = loss.sample((loc, scale), num_samples=3)
+        torch.manual_seed(7)
+        reference = torch.distributions.Normal(loc, scale)
+        reference_samples = reference.sample((3,)).movedim(0, -1)
+
+    probabilities = torch.tensor([0.15, 0.5, 0.8])
+    expected = reference.icdf(probabilities[:, None, None, None]).movedim(0, -1)
+    torch.testing.assert_close(samples, reference_samples)
+    torch.testing.assert_close(sample_mean, samples.mean(dim=-1, keepdim=True))
+    torch.testing.assert_close(quantiles[..., 0], samples.amin(dim=-1))
+    torch.testing.assert_close(quantiles[..., -1], samples.amax(dim=-1))
+    torch.testing.assert_close(quantiles[..., 1:-1], expected)
+    assert not quantiles.requires_grad
+
+
+def test_student_t_quantiles_remain_empirical():
+    loss = DistributionLoss("StudentT", quantiles=[0.15, 0.5, 0.8])
+    loc = torch.zeros(2, 2, 2)
+    args = (torch.full_like(loc, 4), loc, torch.ones_like(loc))
+    samples, _, quantiles = loss.sample(args, num_samples=15)
+
+    expected = torch.quantile(samples, loss.quantiles, dim=-1).movedim(0, -1)
+    torch.testing.assert_close(quantiles, expected)
+
+
 # Unit tests to check MQLoss' stored quantiles
 # attribute is correctly instantiated
 def test_MQLoss_level():
