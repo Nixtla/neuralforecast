@@ -263,14 +263,12 @@ class FreDF(BasePointLoss):
         """
         weights = self._compute_weights(y=y, mask=mask)
 
-        # Time-domain MSE
-        time_losses = (y - y_hat) ** 2
-        time_loss = _weighted_mean(losses=time_losses, weights=weights)
+        # Mask before either reduction: a single padded error affects every FFT bin.
+        errors = torch.where(weights != 0, y - y_hat, 0.0)
+        time_loss = _weighted_mean(losses=errors.square(), weights=weights)
 
-        # Frequency-domain MAE via real FFT along the time axis (dim=1)
-        freq_losses = torch.abs(
-            torch.fft.rfft(y, dim=1) - torch.fft.rfft(y_hat, dim=1)
-        )
+        # By linearity, one FFT of the errors gives the difference of the spectra.
+        freq_losses = torch.abs(torch.fft.rfft(errors, dim=1))
         # rfft output length differs from H; use unweighted mean over freq bins
         freq_loss = freq_losses.mean()
 

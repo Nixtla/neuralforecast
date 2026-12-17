@@ -362,6 +362,21 @@ def test_fredf_alpha1_equals_freq_mae():
     )
 
 
+@pytest.mark.parametrize("padding", [100.0, float("nan")])
+def test_fredf_ignores_masked_steps(padding):
+    y = torch.tensor([[[1.0], [padding], [3.0]]])
+    y_hat = torch.tensor([[[2.0], [5.0], [3.0]]], requires_grad=True)
+    mask = torch.tensor([[[1.0], [0.0], [1.0]]])
+
+    loss = FreDF(alpha=0.5)(y, y_hat, mask=mask)
+    loss.backward()
+
+    # A single unit error has magnitude one in every frequency bin.
+    torch.testing.assert_close(loss, torch.tensor(0.5 * 0.5 + 0.5 * 1.0))
+    assert y_hat.grad[0, 1, 0] == 0
+    assert torch.isfinite(y_hat.grad).all()
+
+
 def test_fredf_perfect_forecast_zero_loss():
     """Perfect forecast should give zero loss for any alpha."""
     y = torch.tensor([[[1.0], [2.0], [3.0]]])
