@@ -1035,7 +1035,7 @@ class BaseModel(pl.LightningModule, metaclass=_RNGIsolatedMeta):
         val_size=0,
         test_size=0,
         random_seed=None,
-        shuffle_train=None,
+        shuffle_train=True,
         distributed_config=None,
     ):
         self._check_exog(dataset)
@@ -1056,10 +1056,6 @@ class BaseModel(pl.LightningModule, metaclass=_RNGIsolatedMeta):
             datamodule_constructor = TimeSeriesDataModule
         else:
             datamodule_constructor = _DistributedTimeSeriesDataModule
-
-        # Multivariate feature mixing depends on a fixed series order.
-        if shuffle_train is None:
-            shuffle_train = not self.MULTIVARIATE
 
         # Explicit dataloader_kwargs override drop_last_loader and shuffle_train.
         dataloader_kwargs = dict(self.dataloader_kwargs or {})

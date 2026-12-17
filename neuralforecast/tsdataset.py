@@ -791,7 +791,7 @@ class TimeSeriesDataModule(pl.LightningDataModule):
 
 
 class _FullPanelLoader(TimeSeriesLoader):
-    """Collate a fixed panel once per training loader, on the current rank."""
+    """Collate the full panel once per fit, then index it in sampler order."""
 
     def __init__(self, dataset, device, **kwargs):
         super().__init__(dataset, **kwargs)
@@ -799,27 +799,31 @@ class _FullPanelLoader(TimeSeriesLoader):
         self._panel = None
 
     def __iter__(self):
-        # Keep DataLoader's per-epoch seeding, including on cache hits.
-        batches = super().__iter__()
+        # Creating the iterator and drawing from the sampler consume the same
+        # RNG as the ordinary loader, so the series order matches it each epoch.
+        super().__iter__()
         if self._panel is None:
+            items = [self.dataset[i] for i in range(len(self.dataset))]
+            panel = self._collate_fn(items)
             self._panel = {
                 key: value.to(self._device) if torch.is_tensor(value) else value
-                for key, value in next(batches).items()
+                for key, value in panel.items()
             }
-        # Callbacks may transform a batch in place. Keep the cached inputs intact.
-        yield {
-            key: value.clone() if torch.is_tensor(value) else value
-            for key, value in self._panel.items()
-        }
+        for indices in self.batch_sampler:
+            # Indexing copies, so in-place batch changes leave the cache intact.
+            idx = torch.as_tensor(indices, device=self._device)
+            yield {
+                key: value[idx] if torch.is_tensor(value) else value
+                for key, value in self._panel.items()
+            }
 
 
 class _MultivariateTimeSeriesDataModule(TimeSeriesDataModule):
     def train_dataloader(self):
-        # Only a deterministic, complete, in-memory panel repeats every step.
-        # Keep custom datasets, samplers and worker settings on the normal path.
+        # Only a complete in-memory panel repeats every step. Keep custom
+        # datasets, samplers and worker settings on the normal path.
         if (
             type(self.dataset) is not TimeSeriesDataset
-            or self.shuffle_train
             or self.dataloaders_kwargs
             or not 0 < len(self.dataset) <= self.batch_size
             or (self.drop_last and self.batch_size != len(self.dataset))
@@ -829,7 +833,9 @@ class _MultivariateTimeSeriesDataModule(TimeSeriesDataModule):
             self.dataset,
             device=self.trainer.strategy.root_device,
             batch_size=self.batch_size,
+            shuffle=self.shuffle_train,
             drop_last=self.drop_last,
+            **self._fit_dataloader_kwargs,
         )
 
     def _release_panel(self):
