@@ -16,6 +16,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
+    env:
+      RAY_ENABLE_UV_RUN_RUNTIME_ENV: "0"
     strategy:
       fail-fast: false
       matrix:

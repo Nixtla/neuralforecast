@@ -88,6 +88,7 @@ class NHITSBlock(nn.Module):
         pooling_mode: str,
         dropout_prob: float,
         activation: str,
+        legacy_block_mlp: bool = False,
     ):
         super().__init__()
 
@@ -114,9 +115,19 @@ class NHITSBlock(nn.Module):
         )
 
         # Block MLPs
-        hidden_layers = [
-            nn.Linear(in_features=input_size, out_features=mlp_units[0][0])
-        ]
+        if legacy_block_mlp:
+            # Layout of checkpoints saved before the block MLP matched the
+            # reference implementation: an extra input Linear with no
+            # activation after it.
+            hidden_layers = [
+                nn.Linear(in_features=input_size, out_features=mlp_units[0][0])
+            ]
+        else:
+            # As in the reference implementation, the first hidden layer reads
+            # the block input and every hidden Linear is followed by the
+            # activation.
+            mlp_units = [[input_size, mlp_units[0][1]], *mlp_units[1:]]
+            hidden_layers = []
         for layer in mlp_units:
             hidden_layers.append(nn.Linear(in_features=layer[0], out_features=layer[1]))
             hidden_layers.append(getattr(nn, activation)())
@@ -197,7 +208,7 @@ class NHITS(BaseModel):
         exclude_insample_y (bool): the model skips the autoregressive features y[t-input_size:t] if True.
         stack_types (List[str]): stacks list in the form N * ['identity'], to be deprecated in favor of `n_stacks`. Note that len(stack_types)=len(n_freq_downsample)=len(n_pool_kernel_size).
         n_blocks (List[int]): Number of blocks for each stack. Note that len(n_blocks) = len(stack_types).
-        mlp_units (List[List[int]]): Structure of hidden layers for each stack type. Each internal list should contain the number of units of each hidden layer. Note that len(n_hidden) = len(stack_types).
+        mlp_units (List[List[int]]): Structure of hidden layers for each stack type. Each internal list should contain the number of units of each hidden layer. Note that len(n_hidden) = len(stack_types). The first hidden layer reads the block input, so `mlp_units[0][0]` is not used.
         n_pool_kernel_size (List[int]): list with the size of the windows to take a max/avg over. Note that len(stack_types)=len(n_freq_downsample)=len(n_pool_kernel_size).
         n_freq_downsample (List[int]): list with the stack's coefficients (inverse expressivity ratios). Note that len(stack_types)=len(n_freq_downsample)=len(n_pool_kernel_size).
         pooling_mode (str): input pooling module from ['MaxPool1d', 'AvgPool1d'].
@@ -285,6 +296,7 @@ class NHITS(BaseModel):
         lr_scheduler=None,
         lr_scheduler_kwargs=None,
         dataloader_kwargs=None,
+        _legacy_block_mlp: bool = False,
         **trainer_kwargs,
     ):
 
@@ -342,8 +354,15 @@ class NHITS(BaseModel):
             interpolation_mode=interpolation_mode,
             dropout_prob_theta=dropout_prob_theta,
             activation=activation,
+            legacy_block_mlp=_legacy_block_mlp,
         )
         self.blocks = torch.nn.ModuleList(blocks)
+
+    @classmethod
+    def _upgrade_hparams(cls, hparams):
+        # Checkpoints saved before the block MLP matched the reference
+        # implementation have no `_legacy_block_mlp` and need the old layout.
+        hparams.setdefault("_legacy_block_mlp", True)
 
     def create_stack(
         self,
@@ -361,6 +380,7 @@ class NHITS(BaseModel):
         futr_input_size,
         hist_input_size,
         stat_input_size,
+        legacy_block_mlp=False,
     ):
 
         block_list = []
@@ -394,6 +414,7 @@ class NHITS(BaseModel):
                     basis=basis,
                     dropout_prob=dropout_prob_theta,
                     activation=activation,
+                    legacy_block_mlp=legacy_block_mlp,
                 )
 
                 # Select type of evaluation and apply it to all layers of block
