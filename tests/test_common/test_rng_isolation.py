@@ -15,8 +15,9 @@ import torch
 
 from neuralforecast import NeuralForecast
 from neuralforecast.losses.pytorch import DistributionLoss
-from neuralforecast.models import MLP, NLinear
-from neuralforecast.utils import AirPassengersPanel
+from neuralforecast.models import MLP, NBEATS, NLinear
+from neuralforecast.tsdataset import TimeSeriesDataset
+from neuralforecast.utils import AirPassengersDF, AirPassengersPanel
 
 
 def _seed(seed):
@@ -139,3 +140,20 @@ def test_sampled_predictions_are_still_reproducible(fitted_probabilistic):
     _seed(8)
     second = fitted_probabilistic.predict()
     assert first.equals(second)
+
+
+def test_decompose_keeps_the_callers_rng_state():
+    dataset, *_ = TimeSeriesDataset.from_df(AirPassengersDF)
+    model = NBEATS(
+        h=12,
+        input_size=24,
+        max_steps=1,
+        accelerator="cpu",
+        enable_progress_bar=False,
+        enable_model_summary=False,
+        logger=False,
+    )
+    expected = _expected(7)
+    _seed(7)
+    model.decompose(dataset=dataset)
+    assert _draw() == expected
