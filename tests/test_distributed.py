@@ -55,6 +55,24 @@ def test_distributed_predict_initializes_static_scalers(monkeypatch):
     assert result.shape == (14, 3)
 
 
+def test_distributed_predict_function_does_not_hold_the_driver(monkeypatch):
+    nf, engine = _make_distributed_worker()
+    captured = {}
+
+    def transform(*, df, using, params, **kwargs):
+        captured["using"] = using
+        return df
+
+    monkeypatch.setattr(fa, "transform", transform)
+
+    nf._predict_distributed(None, None, None, engine)
+
+    # Spark serializes this function for the workers, so it must not reference
+    # the driver's NeuralForecast (its dataset and every model's weights).
+    cells = [cell.cell_contents for cell in captured["using"].__closure__ or ()]
+    assert all(cell is not nf for cell in cells)
+
+
 def test_distributed_simulate_initializes_static_scalers(monkeypatch):
     nf, engine = _make_distributed_worker()
 
