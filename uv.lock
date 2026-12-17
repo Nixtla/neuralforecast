@@ -361,17 +361,18 @@ wheels = [
 
 [[package]]
 name = "captum"
-version = "0.7.0"
+version = "0.9.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "matplotlib" },
     { name = "numpy" },
+    { name = "packaging" },
     { name = "torch" },
     { name = "tqdm" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/5b/0b/db1c79ae2496bf61d10d3439e85321d3df3cefc7a9960347f38722049872/captum-0.7.0.tar.gz", hash = "sha256:7ca87d0dc67b3b7589a730b970b9536172a5468e0e31bf8657fdd73abc568a33", size = 1237972, upload-time = "2023-12-05T08:32:07.126Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/f7/9e/f31758e20c3d2b42b05420936b75f663e7aeae9ba63b84aee5cad1b044a3/captum-0.9.0.tar.gz", hash = "sha256:e4868e22b68224f1a5355d2b7966803c021cf9fe5d893f51f587b4002a666b54", size = 363381, upload-time = "2026-04-17T06:11:39.577Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/e1/76/b21bfd2c35cab2e9a4b68b1977f7488c246c8cffa31e3361ee7610e8b5af/captum-0.7.0-py3-none-any.whl", hash = "sha256:2cbec9aa4b6ec325c2fdf369c1fdabb011017122e2314e2af009496d53a0757c", size = 1330385, upload-time = "2023-12-05T08:32:04.88Z" },
+    { url = "https://files.pythonhosted.org/packages/01/75/c99571fee171bb9d34d3e1df5fdb16d57e2c4c15339eb220e6e6e4539f1c/captum-0.9.0-py3-none-any.whl", hash = "sha256:cda38e1d42c37591d71560bb2f5813ac4cae8d8543afac45279c7efd5945997e", size = 455196, upload-time = "2026-04-17T06:11:38.229Z" },
 ]
 
 [[package]]
@@ -2086,6 +2087,9 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+explain = [
+    { name = "captum" },
+]
 spark = [
     { name = "fugue" },
     { name = "pyarrow" },
@@ -2120,6 +2124,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "captum", marker = "extra == 'explain'", specifier = ">=0.9" },
     { name = "coreforecast", specifier = ">=0.0.17" },
     { name = "fsspec" },
     { name = "fugue", marker = "extra == 'spark'" },
@@ -2136,13 +2141,13 @@ requires-dist = [
     { name = "tornado", specifier = ">=6.5.5" },
     { name = "utilsforecast", specifier = ">=0.2.3" },
 ]
-provides-extras = ["spark"]
+provides-extras = ["explain", "spark"]
 
 [package.metadata.requires-dev]
 aws = [{ name = "fsspec", extras = ["s3"] }]
 dev = [
     { name = "black", specifier = ">=26.10.1" },
-    { name = "captum" },
+    { name = "captum", specifier = ">=0.9" },
     { name = "gitpython" },
     { name = "hyperopt" },
     { name = "ipython", specifier = "<=8.32.0" },
