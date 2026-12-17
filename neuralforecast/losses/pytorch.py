@@ -3437,6 +3437,9 @@ class sCRPS(BasePointLoss):
         """
         if mask is None:
             mask = torch.ones_like(y)
+        else:
+            # Multiplying a masked NaN or infinity by zero would make the norm NaN.
+            y = y.masked_fill(mask == 0, 0.0)
 
         mql = self.mql(y=y, y_hat=y_hat, mask=mask, y_insample=y_insample)
         norm = torch.sum(torch.abs(y) * mask)
