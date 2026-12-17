@@ -4,15 +4,25 @@ Multivariate models need all series in every batch, so we shard the
 time-windows across devices instead of the series.
 """
 import types
+import weakref
 
 import numpy as np
 import pandas as pd
 import pytest
+import pytorch_lightning as pl
 import torch
+from torch.utils.data import RandomSampler, SequentialSampler
 
 from neuralforecast import NeuralForecast
 from neuralforecast.losses.pytorch import MAE
 from neuralforecast.models import NHITS, SOFTS, MLPMultivariate, TSMixer
+from neuralforecast.tsdataset import (
+    TimeSeriesDataModule,
+    TimeSeriesDataset,
+    TimeSeriesLoader,
+    _FullPanelLoader,
+    _MultivariateTimeSeriesDataModule,
+)
 
 MULTIVARIATE_MODELS = [TSMixer, MLPMultivariate, SOFTS]
 
@@ -76,6 +86,181 @@ def _make_df(n_series=4, length=60):
         ],
         ignore_index=True,
     )
+
+
+@pytest.mark.parametrize("model_cls", [NHITS, TSMixer, MLPMultivariate])
+@pytest.mark.parametrize("shuffle", [None, True, False])
+def test_fit_series_order(model_cls, shuffle, tmp_path):
+    orders, samplers = [], []
+
+    class RecordOrder(pl.Callback):
+        def on_train_start(self, trainer, pl_module):
+            samplers.append(trainer.train_dataloader.sampler)
+
+        def on_train_batch_start(self, trainer, pl_module, batch, batch_idx):
+            orders.append(batch["temporal"][:, batch["y_idx"], -1].clone())
+
+    df = _make_df(n_series=3, length=12)
+    kwargs = {} if shuffle is None else {"dataloader_kwargs": {"shuffle": shuffle}}
+    model = model_cls(
+        **_model_kwargs(model_cls, max_steps=3),
+        batch_size=3,
+        accelerator="cpu",
+        devices=1,
+        callbacks=[RecordOrder()],
+        logger=False,
+        enable_progress_bar=False,
+        enable_model_summary=False,
+        default_root_dir=tmp_path,
+        **kwargs,
+    )
+    nf = NeuralForecast(models=[model], freq="15min")
+    nf.fit(df)
+
+    # Training shuffles the series by default, multivariate models included.
+    expected_shuffle = True if shuffle is None else shuffle
+    sampler_cls = RandomSampler if expected_shuffle else SequentialSampler
+    assert len(samplers) == 1
+    assert isinstance(samplers[0], sampler_cls)
+    if not expected_shuffle:
+        expected = torch.tensor(df.groupby("unique_id")["y"].last().to_numpy())
+        assert len(orders) == 3
+        for order in orders:
+            torch.testing.assert_close(order, expected.float())
+
+
+def _ragged_dataset():
+    # Series of different lengths, so the panel is padded, plus static features.
+    df = _make_df(n_series=6, length=20)
+    offsets = pd.to_timedelta(df["unique_id"].str[1:].astype(int) * 15, unit="min")
+    df = df[df["ds"] >= df["ds"].min() + offsets]
+    static = pd.DataFrame({"unique_id": [f"s{i}" for i in range(6)], "region": range(6)})
+    dataset, *_ = TimeSeriesDataset.from_df(df, static_df=static)
+    return dataset
+
+
+@pytest.mark.parametrize("shuffle", [True, False])
+def test_full_panel_loader_matches_ordinary_loader(shuffle):
+    dataset = _ragged_dataset()
+    n_epochs = 4
+
+    def run(loader):
+        torch.manual_seed(0)
+        batches = [batch for _ in range(n_epochs) for batch in loader]
+        return batches, torch.get_rng_state()
+
+    expected, expected_state = run(
+        TimeSeriesLoader(dataset, batch_size=6, shuffle=shuffle)
+    )
+    actual, actual_state = run(
+        _FullPanelLoader(dataset, device="cpu", batch_size=6, shuffle=shuffle)
+    )
+
+    assert len(actual) == len(expected) == n_epochs
+    for got, want in zip(actual, expected):
+        assert got.keys() == want.keys()
+        for key in want:
+            if torch.is_tensor(want[key]):
+                torch.testing.assert_close(got[key], want[key], rtol=0, atol=0)
+            else:
+                assert np.array_equal(got[key], want[key])
+    torch.testing.assert_close(actual_state, expected_state, rtol=0, atol=0)
+    orders = {tuple(batch["static"].flatten().tolist()) for batch in actual}
+    assert (len(orders) > 1) is shuffle
+
+
+@pytest.mark.parametrize("model_cls", [TSMixer, MLPMultivariate])
+def test_cached_panel_fit_matches_ordinary_loader(model_cls, monkeypatch, tmp_path):
+    df = _make_df(n_series=3, length=40)
+    reads = []
+    getitem = TimeSeriesDataset.__getitem__
+
+    def record_read(dataset, index):
+        reads.append(index)
+        return getitem(dataset, index)
+
+    monkeypatch.setattr(TimeSeriesDataset, "__getitem__", record_read)
+
+    def fit_predict():
+        reads.clear()
+        model = model_cls(
+            **_model_kwargs(model_cls, max_steps=10),
+            accelerator="cpu",
+            devices=1,
+            logger=False,
+            enable_progress_bar=False,
+            enable_model_summary=False,
+            default_root_dir=tmp_path,
+        )
+        nf = NeuralForecast(models=[model], freq="15min")
+        nf.fit(df)
+        return nf.predict(), len(reads)
+
+    cached, cached_reads = fit_predict()
+    monkeypatch.setattr(
+        _MultivariateTimeSeriesDataModule,
+        "train_dataloader",
+        TimeSeriesDataModule.train_dataloader,
+    )
+    ordinary, ordinary_reads = fit_predict()
+
+    # The cache reads each series once; the ordinary loader reads them every step.
+    assert cached_reads < ordinary_reads
+    pd.testing.assert_frame_equal(cached, ordinary)
+
+
+def test_multivariate_panel_is_built_once_per_fit(monkeypatch, tmp_path):
+    reads = []
+    getitem = TimeSeriesDataset.__getitem__
+
+    def record_read(dataset, index):
+        reads.append(index)
+        return getitem(dataset, index)
+
+    monkeypatch.setattr(TimeSeriesDataset, "__getitem__", record_read)
+    panels = []
+    cached = []
+
+    class InspectPanel(pl.Callback):
+        def on_train_batch_start(self, trainer, pl_module, batch, batch_idx):
+            # The static feature is the series id, so it gives each step's order.
+            ids = batch["static"].flatten().long()
+            assert sorted(ids.tolist()) == [0, 1, 2]
+            panels.append(batch["temporal"][ids.argsort()].clone())
+            if trainer.global_step == 0:
+                panel = trainer.train_dataloader._panel
+                cached.extend(weakref.ref(panel[key]) for key in ("temporal", "static"))
+            # A training callback may transform the current batch in place.
+            batch["temporal"][:, batch["y_idx"]] += 1
+            batch["static"].zero_()
+
+    model = MLPMultivariate(
+        **_model_kwargs(MLPMultivariate, max_steps=3),
+        batch_size=3,
+        accelerator="cpu",
+        devices=1,
+        callbacks=[InspectPanel()],
+        logger=False,
+        enable_progress_bar=False,
+        enable_model_summary=False,
+        default_root_dir=tmp_path,
+    )
+    nf = NeuralForecast(models=[model], freq="15min")
+    df = _make_df(n_series=3, length=12).iloc[1:]
+    static = pd.DataFrame({"unique_id": df["unique_id"].unique(), "region": range(3)})
+    for offset in (0, 10):
+        reads.clear()
+        panels.clear()
+        cached.clear()
+        frame = df.assign(y=df["y"] + offset)
+        nf.fit(frame, static_df=static)
+        assert cached and all(ref() is None for ref in cached)
+        assert reads == [0, 1, 2]
+        assert len(panels) == 3
+        expected = torch.tensor(frame.groupby("unique_id")["y"].last().to_numpy())
+        torch.testing.assert_close(panels[0][:, 0, -1], expected.float())
+        for panel in panels[1:]:
+            torch.testing.assert_close(panel, panels[0])
 
 
 @pytest.mark.parametrize("model_cls", MULTIVARIATE_MODELS)

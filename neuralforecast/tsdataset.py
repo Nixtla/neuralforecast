@@ -790,6 +790,67 @@ class TimeSeriesDataModule(pl.LightningDataModule):
         return loader
 
 
+class _FullPanelLoader(TimeSeriesLoader):
+    """Collate the full panel once per fit, then index it in sampler order."""
+
+    def __init__(self, dataset, device, **kwargs):
+        super().__init__(dataset, **kwargs)
+        self._device = device
+        self._panel = None
+
+    def __iter__(self):
+        # Creating the iterator and drawing from the sampler consume the same
+        # RNG as the ordinary loader, so the series order matches it each epoch.
+        super().__iter__()
+        if self._panel is None:
+            items = [self.dataset[i] for i in range(len(self.dataset))]
+            panel = self._collate_fn(items)
+            self._panel = {
+                key: value.to(self._device) if torch.is_tensor(value) else value
+                for key, value in panel.items()
+            }
+        for indices in self.batch_sampler:
+            # Indexing copies, so in-place batch changes leave the cache intact.
+            idx = torch.as_tensor(indices, device=self._device)
+            yield {
+                key: value[idx] if torch.is_tensor(value) else value
+                for key, value in self._panel.items()
+            }
+
+
+class _MultivariateTimeSeriesDataModule(TimeSeriesDataModule):
+    def train_dataloader(self):
+        # Only a complete in-memory panel repeats every step. Keep custom
+        # datasets, samplers and worker settings on the normal path.
+        if (
+            type(self.dataset) is not TimeSeriesDataset
+            or self.dataloaders_kwargs
+            or not 0 < len(self.dataset) <= self.batch_size
+            or (self.drop_last and self.batch_size != len(self.dataset))
+        ):
+            return super().train_dataloader()
+        return _FullPanelLoader(
+            self.dataset,
+            device=self.trainer.strategy.root_device,
+            batch_size=self.batch_size,
+            shuffle=self.shuffle_train,
+            drop_last=self.drop_last,
+            **self._fit_dataloader_kwargs,
+        )
+
+    def _release_panel(self):
+        # Lightning can retain the loader through a reference cycle after fit.
+        loader = self.trainer.train_dataloader
+        if isinstance(loader, _FullPanelLoader):
+            loader._panel = None
+
+    def teardown(self, stage):
+        self._release_panel()
+
+    def on_exception(self, exception):
+        self._release_panel()
+
+
 class _DistributedTimeSeriesDataModule(TimeSeriesDataModule):
     def __init__(
         self,

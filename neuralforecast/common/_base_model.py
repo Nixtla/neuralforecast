@@ -23,6 +23,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from pytorch_lightning.callbacks.early_stopping import EarlyStopping
+from pytorch_lightning.utilities.model_helpers import is_overridden
 
 import neuralforecast.losses.pytorch as losses
 from neuralforecast._serialization import (
@@ -41,6 +42,7 @@ from neuralforecast.tsdataset import (
     BaseTimeSeriesDataset,
     TimeSeriesDataModule,
     _DistributedTimeSeriesDataModule,
+    _MultivariateTimeSeriesDataModule,
 )
 
 from ..losses.pytorch import BasePointLoss, DistributionLoss
@@ -1042,7 +1044,15 @@ class BaseModel(pl.LightningModule, metaclass=_RNGIsolatedMeta):
         self.val_size = val_size
         self.test_size = test_size
         is_local = isinstance(dataset, BaseTimeSeriesDataset)
-        if is_local:
+        if (
+            is_local
+            and self.MULTIVARIATE
+            and not self.trainer_kwargs.get("use_distributed_sampler")
+            and not is_overridden("on_before_batch_transfer", self)
+            and not is_overridden("transfer_batch_to_device", self)
+        ):
+            datamodule_constructor = _MultivariateTimeSeriesDataModule
+        elif is_local:
             datamodule_constructor = TimeSeriesDataModule
         else:
             datamodule_constructor = _DistributedTimeSeriesDataModule
