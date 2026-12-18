@@ -377,6 +377,17 @@ def test_fredf_ignores_masked_steps(padding):
     assert torch.isfinite(y_hat.grad).all()
 
 
+@pytest.mark.parametrize("first_weight", [0.0, 1e-8])
+def test_fredf_horizon_weight_does_not_mask_observations(first_weight):
+    y = torch.tensor([[[1.0], [0.0], [0.0]]])
+    weights = torch.tensor([first_weight, 1.0, 1.0])
+    loss = FreDF(alpha=1.0, horizon_weight=weights)
+
+    # The first step is observed, so its unit error contributes to every bin.
+    result = loss(y, torch.zeros_like(y), mask=torch.ones_like(y))
+    torch.testing.assert_close(result, torch.tensor(1.0))
+
+
 def test_fredf_perfect_forecast_zero_loss():
     """Perfect forecast should give zero loss for any alpha."""
     y = torch.tensor([[[1.0], [2.0], [3.0]]])
