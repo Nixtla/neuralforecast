@@ -605,12 +605,10 @@ class TimeMixer(BaseModel):
             x_enc_ori = x_enc_sampling
 
             if x_mark_enc_mark_ori is not None:
-                x_mark_sampling_list.append(
-                    x_mark_enc_mark_ori[:, :: self.down_sampling_window, :]
-                )
                 x_mark_enc_mark_ori = x_mark_enc_mark_ori[
                     :, :: self.down_sampling_window, :
-                ]
+                ][:, : x_enc_sampling.shape[2], :]
+                x_mark_sampling_list.append(x_mark_enc_mark_ori)
 
         x_enc = x_enc_sampling_list
         if x_mark_enc_mark_ori is not None:
