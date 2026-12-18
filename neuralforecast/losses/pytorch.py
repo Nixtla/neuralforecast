@@ -2363,7 +2363,7 @@ class PMM(_BaseLoss):
         samples = _sample_mixture(distr, ("rate",), num_samples)
         samples = samples.permute(
             1, 2, 3, 0
-        )  # [samples, B, H, N] -> [B, H, N, samples]
+        ).contiguous()  # [samples, B, H, N] -> [B, H, N, samples]
 
         sample_mean = torch.mean(samples, dim=-1, keepdim=True)
 
@@ -2583,7 +2583,7 @@ class GMM(_BaseLoss):
         samples = _sample_mixture(distr, ("loc", "scale"), num_samples)
         samples = samples.permute(
             1, 2, 3, 0
-        )  # [samples, B, H, N] -> [B, H, N, samples]
+        ).contiguous()  # [samples, B, H, N] -> [B, H, N, samples]
 
         sample_mean = torch.mean(samples, dim=-1, keepdim=True)
 
@@ -2809,7 +2809,7 @@ class NBMM(_BaseLoss):
         samples = _sample_mixture(distr, ("total_count", "probs"), num_samples)
         samples = samples.permute(
             1, 2, 3, 0
-        )  # [samples, B, H, N] -> [B, H, N, samples]
+        ).contiguous()  # [samples, B, H, N] -> [B, H, N, samples]
 
         sample_mean = torch.mean(samples, dim=-1, keepdim=True)
 

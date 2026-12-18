@@ -208,6 +208,34 @@ def test_mixture_sample_matches_mixture_moments(loss_cls, weighted):
 
 
 @pytest.mark.parametrize("loss_cls", [PMM, GMM, NBMM])
+@pytest.mark.parametrize("weighted", [False, True])
+@pytest.mark.parametrize("num_samples", [None, 7])
+def test_mixture_sample_uses_contiguous_quantile_input(
+    loss_cls, weighted, num_samples, monkeypatch
+):
+    loss, distr_args = _mixture_distr_args(loss_cls, weighted, B=2, h=3)
+    loss.num_samples = 17
+    distr_args = tuple(arg.expand(2, 3, 2, 3) for arg in distr_args)
+    quantile = torch.quantile
+    inputs = []
+
+    def checked_quantile(input, q, dim):
+        assert input.is_contiguous()
+        inputs.append(input)
+        return quantile(input, q, dim=dim)
+
+    monkeypatch.setattr(torch, "quantile", checked_quantile)
+    samples, sample_mean, quants = loss.sample(distr_args, num_samples=num_samples)
+
+    assert len(inputs) == 1
+    assert inputs[0] is samples
+    assert samples.shape == (2, 3, 2, num_samples or loss.num_samples)
+    torch.testing.assert_close(sample_mean, samples.mean(dim=-1, keepdim=True))
+    expected = quantile(samples, loss.quantiles, dim=-1).permute(1, 2, 3, 0)
+    torch.testing.assert_close(quants, expected)
+
+
+@pytest.mark.parametrize("loss_cls", [PMM, GMM, NBMM])
 def test_mixture_sample_picks_components_by_weight(loss_cls):
     # Two components far apart, weighted 1:3. Every draw must come from one
     # of them, and three quarters from the second.
