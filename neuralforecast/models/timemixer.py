@@ -5,7 +5,6 @@ __all__ = ['DataEmbedding_wo_pos', 'DFT_series_decomp', 'MultiScaleSeasonMixing'
            'PastDecomposableMixing', 'TimeMixer']
 
 
-import math
 from typing import Optional
 
 import numpy as np
@@ -22,6 +21,21 @@ from neuralforecast.common._modules import (
 
 from ..common._base_model import BaseModel
 from ..losses.pytorch import MAE
+
+
+def _scale_lengths(seq_len, window, layers, method):
+    """Length of each scale produced by the down-sampling in TimeMixer.
+
+    Avg/max pooling floor the length at every step, the strided conv
+    (kernel 3, padding 1) ceils it.
+    """
+    lens = [seq_len]
+    for _ in range(layers):
+        if method == "conv":
+            lens.append(-(-lens[-1] // window))
+        else:
+            lens.append(lens[-1] // window)
+    return lens
 
 
 class DataEmbedding_wo_pos(nn.Module):
@@ -74,20 +88,29 @@ class MultiScaleSeasonMixing(nn.Module):
     Bottom-up mixing season pattern
     """
 
-    def __init__(self, seq_len, down_sampling_window, down_sampling_layers):
+    def __init__(
+        self,
+        seq_len,
+        down_sampling_window,
+        down_sampling_layers,
+        down_sampling_method="avg",
+    ):
         super(MultiScaleSeasonMixing, self).__init__()
+        lens = _scale_lengths(
+            seq_len, down_sampling_window, down_sampling_layers, down_sampling_method
+        )
 
         self.down_sampling_layers = torch.nn.ModuleList(
             [
                 nn.Sequential(
                     torch.nn.Linear(
-                        math.ceil(seq_len // (down_sampling_window**i)),
-                        math.ceil(seq_len // (down_sampling_window ** (i + 1))),
+                        lens[i],
+                        lens[i + 1],
                     ),
                     nn.GELU(),
                     torch.nn.Linear(
-                        math.ceil(seq_len // (down_sampling_window ** (i + 1))),
-                        math.ceil(seq_len // (down_sampling_window ** (i + 1))),
+                        lens[i + 1],
+                        lens[i + 1],
                     ),
                 )
                 for i in range(down_sampling_layers)
@@ -117,20 +140,29 @@ class MultiScaleTrendMixing(nn.Module):
     Top-down mixing trend pattern
     """
 
-    def __init__(self, seq_len, down_sampling_window, down_sampling_layers):
+    def __init__(
+        self,
+        seq_len,
+        down_sampling_window,
+        down_sampling_layers,
+        down_sampling_method="avg",
+    ):
         super(MultiScaleTrendMixing, self).__init__()
+        lens = _scale_lengths(
+            seq_len, down_sampling_window, down_sampling_layers, down_sampling_method
+        )
 
         self.up_sampling_layers = torch.nn.ModuleList(
             [
                 nn.Sequential(
                     torch.nn.Linear(
-                        math.ceil(seq_len / (down_sampling_window ** (i + 1))),
-                        math.ceil(seq_len / (down_sampling_window**i)),
+                        lens[i + 1],
+                        lens[i],
                     ),
                     nn.GELU(),
                     torch.nn.Linear(
-                        math.ceil(seq_len / (down_sampling_window**i)),
-                        math.ceil(seq_len / (down_sampling_window**i)),
+                        lens[i],
+                        lens[i],
                     ),
                 )
                 for i in reversed(range(down_sampling_layers))
@@ -176,6 +208,7 @@ class PastDecomposableMixing(nn.Module):
         d_ff,
         moving_avg,
         top_k,
+        down_sampling_method="avg",
     ):
         super(PastDecomposableMixing, self).__init__()
         self.seq_len = seq_len
@@ -203,12 +236,18 @@ class PastDecomposableMixing(nn.Module):
 
         # Mixing season
         self.mixing_multi_scale_season = MultiScaleSeasonMixing(
-            self.seq_len, self.down_sampling_window, self.down_sampling_layers
+            self.seq_len,
+            self.down_sampling_window,
+            self.down_sampling_layers,
+            down_sampling_method,
         )
 
         # Mxing trend
         self.mixing_multi_scale_trend = MultiScaleTrendMixing(
-            self.seq_len, self.down_sampling_window, self.down_sampling_layers
+            self.seq_len,
+            self.down_sampling_window,
+            self.down_sampling_layers,
+            down_sampling_method,
         )
 
         self.out_cross_layer = nn.Sequential(
@@ -421,6 +460,12 @@ class TimeMixer(BaseModel):
         self.down_sampling_layers = down_sampling_layers
         self.down_sampling_window = down_sampling_window
         self.down_sampling_method = down_sampling_method
+        self.scale_lengths = _scale_lengths(
+            self.input_size,
+            self.down_sampling_window,
+            self.down_sampling_layers,
+            self.down_sampling_method,
+        )
 
         self.pdm_blocks = nn.ModuleList(
             [
@@ -436,6 +481,7 @@ class TimeMixer(BaseModel):
                     self.d_ff,
                     self.moving_avg,
                     self.top_k,
+                    self.down_sampling_method,
                 )
                 for _ in range(self.e_layers)
             ]
@@ -464,7 +510,7 @@ class TimeMixer(BaseModel):
         self.predict_layers = torch.nn.ModuleList(
             [
                 torch.nn.Linear(
-                    math.ceil(self.input_size // (self.down_sampling_window**i)),
+                    self.scale_lengths[i],
                     self.h,
                 )
                 for i in range(self.down_sampling_layers + 1)
@@ -479,8 +525,8 @@ class TimeMixer(BaseModel):
             self.out_res_layers = torch.nn.ModuleList(
                 [
                     torch.nn.Linear(
-                        self.input_size // (self.down_sampling_window**i),
-                        self.input_size // (self.down_sampling_window**i),
+                        self.scale_lengths[i],
+                        self.scale_lengths[i],
                     )
                     for i in range(self.down_sampling_layers + 1)
                 ]
@@ -489,7 +535,7 @@ class TimeMixer(BaseModel):
             self.regression_layers = torch.nn.ModuleList(
                 [
                     torch.nn.Linear(
-                        self.input_size // (self.down_sampling_window**i),
+                        self.scale_lengths[i],
                         self.h,
                     )
                     for i in range(self.down_sampling_layers + 1)
@@ -559,12 +605,10 @@ class TimeMixer(BaseModel):
             x_enc_ori = x_enc_sampling
 
             if x_mark_enc_mark_ori is not None:
-                x_mark_sampling_list.append(
-                    x_mark_enc_mark_ori[:, :: self.down_sampling_window, :]
-                )
                 x_mark_enc_mark_ori = x_mark_enc_mark_ori[
                     :, :: self.down_sampling_window, :
-                ]
+                ][:, : x_enc_sampling.shape[2], :]
+                x_mark_sampling_list.append(x_mark_enc_mark_ori)
 
         x_enc = x_enc_sampling_list
         if x_mark_enc_mark_ori is not None:
