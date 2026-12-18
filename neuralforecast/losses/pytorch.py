@@ -3380,6 +3380,7 @@ class Accuracy(BasePointLoss):
 
         weights = self._compute_weights(y=y, mask=mask)
         measure = (y == y_hat).to(weights.dtype)
+        weights = weights.expand_as(measure)
         accuracy = _weighted_mean(losses=measure, weights=weights)
         return accuracy
 

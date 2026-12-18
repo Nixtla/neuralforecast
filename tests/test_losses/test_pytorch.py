@@ -696,6 +696,19 @@ def test_Accuracy_ignores_masked_steps():
     assert accuracy(y=y, y_hat=y_hat, y_insample=None) == 3 / 8
 
 
+def test_Accuracy_multivariate_shared_mask():
+    y = torch.tensor([[[1, 2], [3, 4]]])
+    y_hat = torch.tensor([[[1, 2], [0, 0]]])
+    mask = torch.tensor([[[1], [0]]])
+
+    accuracy = Accuracy()
+    # Shared [B, H, 1] mask over [B, H, N] multivariate tensors must not undercount denominator
+    assert accuracy(y=y, y_hat=y_hat, y_insample=None, mask=mask) == 1.0
+    # Partial hit on unmasked step: 1 of 2 series correct -> 0.5
+    y_hat_partial = torch.tensor([[[1, 0], [0, 0]]])
+    assert accuracy(y=y, y_hat=y_hat_partial, y_insample=None, mask=mask) == 0.5
+
+
 # The distribution mean is only needed at prediction, so the training loss must
 # not compute it. For ISQF it is a 1000-sample estimate.
 def test_DistributionLoss_training_step_skips_distribution_mean():
