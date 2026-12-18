@@ -223,8 +223,9 @@ class FreDF(BasePointLoss):
             When ``alpha=0`` the loss reduces to pure time-domain MSE;
             when ``alpha=1`` it reduces to pure frequency-domain MAE.
             Defaults to 0.5.
-        horizon_weight (Optional[torch.Tensor]): Tensor of size h, weight for
-            each timestamp of the forecasting window. Defaults to None.
+        horizon_weight (Optional[torch.Tensor]): Per-step weights for the
+            time-domain MSE. Only the observation mask excludes steps from
+            the frequency-domain term. Defaults to None.
 
     References
     ----------
@@ -263,14 +264,14 @@ class FreDF(BasePointLoss):
         """
         weights = self._compute_weights(y=y, mask=mask)
 
-        # Time-domain MSE
-        time_losses = (y - y_hat) ** 2
-        time_loss = _weighted_mean(losses=time_losses, weights=weights)
+        errors = y - y_hat
+        if mask is not None:
+            # A single padded error affects every FFT bin.
+            errors = torch.where(mask != 0, errors, 0.0)
+        time_loss = _weighted_mean(losses=errors.square(), weights=weights)
 
-        # Frequency-domain MAE via real FFT along the time axis (dim=1)
-        freq_losses = torch.abs(
-            torch.fft.rfft(y, dim=1) - torch.fft.rfft(y_hat, dim=1)
-        )
+        # By linearity, one FFT of the errors gives the difference of the spectra.
+        freq_losses = torch.abs(torch.fft.rfft(errors, dim=1))
         # rfft output length differs from H; use unweighted mean over freq bins
         freq_loss = freq_losses.mean()
 
