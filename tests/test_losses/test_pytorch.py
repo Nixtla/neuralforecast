@@ -720,3 +720,22 @@ def test_sample_sets_distribution_mean(loss_name):
     expected = loss.get_distribution(distr_args).mean
     torch.testing.assert_close(loss.distr_mean, expected)
     assert not loss.distr_mean.requires_grad
+
+
+@pytest.mark.parametrize("num_pieces", [1, 5])
+def test_isqf_zero_height_piece_has_finite_loss_and_grad(num_pieces):
+    # Quantile knot increments of ~tol on top of a ~1e4 first knot round to the
+    # same float32 value, so a spline piece has zero height (#1813).
+    loss = DistributionLoss("ISQF", level=[80, 90], num_pieces=num_pieces)
+    x = torch.zeros(2, 3, loss.outputsize_multiplier)
+    num_qk = sum("quantile_knot" in name for name in loss.param_names)
+    x[..., -num_qk] = 1e4
+    x[..., -num_qk + 1 :] = -20.0
+    x.requires_grad_(True)
+    y = torch.full((2, 3, 1), 1e4)
+    mask = torch.ones_like(y)
+    mask[0] = 0
+    value = loss(y, loss.scale_decouple(loss.domain_map(x)), mask=mask)
+    value.backward()
+    assert torch.isfinite(value)
+    assert torch.isfinite(x.grad).all()
