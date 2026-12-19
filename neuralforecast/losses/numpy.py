@@ -226,7 +226,7 @@ def smape(
     if np.isscalar(smape):
         assert smape <= 2, "SMAPE should be lower than 200"
     else:
-        assert all(smape <= 2), "SMAPE should be lower than 200"
+        assert np.all(smape <= 2), "SMAPE should be lower than 200"
 
     return smape
 
