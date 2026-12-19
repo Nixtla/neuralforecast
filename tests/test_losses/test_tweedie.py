@@ -7,6 +7,8 @@ from neuralforecast.losses.pytorch import DistributionLoss, Tweedie
 from neuralforecast.models import MLP
 from neuralforecast.utils import generate_series
 
+from tests.helpers.mps import args_on_mps, assert_on_mps, requires_mps
+
 
 def _distr_args(loss, x, loc, scale):
     loc, scale = torch.full((1, 1, 1), loc), torch.full((1, 1, 1), scale)
@@ -75,3 +77,33 @@ def test_sample_has_the_compound_poisson_zero_mass(rho):
     expected = torch.exp(-mu.pow(2 - rho) / (2 - rho))
     torch.testing.assert_close((samples == 0).float().mean(0), expected, rtol=0, atol=0.01)
     assert (samples >= 0).all()
+
+
+@requires_mps
+def test_distribution_loss_sample_draws_poisson_on_the_cpu_for_mps(
+    poisson_without_mps_fallback,
+):
+    loss = DistributionLoss(distribution="Tweedie", rho=1.5)
+    distr_args = args_on_mps(loss)
+
+    samples, sample_mean, quants = loss.sample(distr_args, num_samples=8)
+
+    assert samples.shape == (3, 4, 1, 8)
+    assert_on_mps(samples, sample_mean, quants)
+    assert poisson_without_mps_fallback
+    assert set(poisson_without_mps_fallback) == {"cpu"}
+
+
+@requires_mps
+def test_tweedie_sample_draws_poisson_on_the_cpu_for_mps(
+    poisson_without_mps_fallback,
+):
+    distr = Tweedie(log_mu=torch.full((4,), 2.0, device="mps"), rho=1.5)
+
+    samples = distr.sample((8,))
+
+    assert samples.shape == (8, 4)
+    assert samples.device.type == "mps"
+    assert (samples >= 0).all()
+    assert poisson_without_mps_fallback
+    assert set(poisson_without_mps_fallback) == {"cpu"}

@@ -5,7 +5,7 @@ __all__ = ['BasePointLoss', 'MAE', 'MSE', 'RMSE', 'MAPE', 'SMAPE', 'MASE', 'relM
 
 import warnings
 from functools import partial
-from typing import List, Optional, Tuple, Union
+from typing import Callable, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
@@ -1083,6 +1083,24 @@ def est_beta(mu, rho):
     return mu ** (1 - rho) / (rho - 1)
 
 
+def _sample_off_mps(
+    tensors: Tuple[torch.Tensor, ...],
+    draw: Callable[[Tuple[torch.Tensor, ...]], torch.Tensor],
+) -> torch.Tensor:
+    """Draw samples on the CPU when the parameters are on MPS.
+
+    `aten::poisson` is not implemented for MPS, and the Poisson,
+    NegativeBinomial and Tweedie samplers all draw Poisson samples. Running
+    those draws on the CPU keeps `predict` working without
+    `PYTORCH_ENABLE_MPS_FALLBACK`; the samples are moved back to the device of
+    the parameters.
+    """
+    device = tensors[0].device
+    if device.type == "mps":
+        return draw(tuple(tensor.cpu() for tensor in tensors)).to(device)
+    return draw(tensors)
+
+
 class Tweedie(Distribution):
     r"""Tweedie Distribution.
 
@@ -1155,13 +1173,16 @@ class Tweedie(Distribution):
             alpha = alpha.expand(shape)
             beta = beta.expand(shape)
 
-            N = torch.poisson(rate)
-            # Zero-count draws are masked below, but Gamma still needs a valid shape.
-            gamma = Gamma(N.clamp_min(1) * alpha, beta)
-            samples = gamma.sample()
-            samples[N == 0] = 0
+            def draw(tensors):
+                rate, alpha, beta = tensors
+                N = torch.poisson(rate)
+                # Zero-count draws are masked below, but Gamma still needs a valid shape.
+                gamma = Gamma(N.clamp_min(1) * alpha, beta)
+                samples = gamma.sample()
+                samples[N == 0] = 0
+                return samples
 
-            return samples
+            return _sample_off_mps((rate, alpha, beta), draw)
 
     def log_prob(self, y_true):
         rho = self.rho
@@ -2096,13 +2117,15 @@ class DistributionLoss(_BaseLoss):
             distr.support = constraints.nonnegative
         return distr
 
-    def sample(self, distr_args: torch.Tensor, num_samples: Optional[int] = None):
+    def sample(
+        self, distr_args: Tuple[torch.Tensor, ...], num_samples: Optional[int] = None
+    ):
         """
         Construct the empirical quantiles from the estimated Distribution,
         sampling from it `num_samples` independently.
 
         Args:
-            distr_args (torch.Tensor): Constructor arguments for the underlying Distribution type.
+            distr_args (Tuple[torch.Tensor, ...]): Constructor arguments for the underlying Distribution type.
             num_samples (int, optional): Overwrite number of samples for the empirical quantiles. Defaults to None.
 
         Returns:
@@ -2114,7 +2137,19 @@ class DistributionLoss(_BaseLoss):
         # Instantiate Scaled Decoupled Distribution
         distr = self.get_distribution(distr_args=distr_args, **self.distribution_kwargs)
         self.distr_mean = distr.mean.detach()
-        samples = distr.sample(sample_shape=(num_samples,))
+
+        if distr_args[0].device.type == "mps" and isinstance(
+            distr, (Poisson, NegativeBinomial)
+        ):
+
+            def draw(tensors):
+                return self.get_distribution(
+                    distr_args=tensors, **self.distribution_kwargs
+                ).sample(sample_shape=(num_samples,))
+
+            samples = _sample_off_mps(distr_args, draw)
+        else:
+            samples = distr.sample(sample_shape=(num_samples,))
         samples = samples.permute(
             1, 2, 3, 0
         )  # [samples, B, H, N] -> [B, H, N, samples]
@@ -2203,6 +2238,13 @@ def _sample_mixture(distr: MixtureSameFamily, param_names, num_samples: int):
             param = getattr(components, name)
             param = param.expand(num_samples, *param.shape)
             params[name] = torch.gather(param, -1, idx).squeeze(-1)
+
+        if isinstance(components, (Poisson, NegativeBinomial)):
+
+            def draw(tensors):
+                return type(components)(**dict(zip(param_names, tensors))).sample()
+
+            return _sample_off_mps(tuple(params[name] for name in param_names), draw)
         return type(components)(**params).sample()
 
 
