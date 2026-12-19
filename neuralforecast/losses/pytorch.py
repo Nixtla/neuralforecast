@@ -2138,7 +2138,9 @@ class DistributionLoss(_BaseLoss):
         distr = self.get_distribution(distr_args=distr_args, **self.distribution_kwargs)
         self.distr_mean = distr.mean.detach()
 
-        if isinstance(distr, (Poisson, NegativeBinomial)):
+        if distr_args[0].device.type == "mps" and isinstance(
+            distr, (Poisson, NegativeBinomial)
+        ):
 
             def draw(tensors):
                 return self.get_distribution(
