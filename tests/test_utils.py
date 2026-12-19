@@ -10,6 +10,7 @@ from neuralforecast.utils import (
     PredictionIntervals,
     WeekOfYear,
     _format_level,
+    add_conformal_error_intervals,
     augment_calendar_df,
     level_to_quantiles,
     quantiles_to_level,
@@ -164,3 +165,55 @@ def test_uncross_quantiles_keeps_the_column_order():
 
     assert uncross_quantiles(fcsts, [0.5, 0.1, 0.9]).tolist() == [[5.0, 1.0, 9.0]]
     assert uncross_quantiles(fcsts, [0.1, 0.5, 0.9]).tolist() == [[1.0, 5.0, 9.0]]
+
+
+def test_add_conformal_error_intervals_asymmetric_and_unsorted_quantiles():
+    n_series, cs_n_windows, horizon = 2, 5, 3
+    rng = np.random.default_rng(0)
+    # Distinct positive error magnitudes across windows so every quantile differs.
+    scores = np.arange(1, n_series * cs_n_windows * horizon + 1, dtype=float)
+    cs_df = pd.DataFrame({"M": scores})
+    fcsts = rng.normal(loc=100.0, scale=5.0, size=(n_series * horizon, 1))
+
+    # Reference values from symmetric levels:
+    # level=80 -> lo-80 (q=0.1), hi-80 (q=0.9)
+    # level=60 -> lo-60 (q=0.2), hi-60 (q=0.8)
+    # level=40 -> lo-40 (q=0.3), hi-40 (q=0.7)
+    ref_vals, ref_cols = add_conformal_error_intervals(
+        fcsts, cs_df, "M", cs_n_windows, n_series, horizon, level=[40, 60, 80]
+    )
+    ref = dict(zip(ref_cols, ref_vals[:, 1:].T))
+
+    # Single lower quantile must match lo-80 (1 - 0.1 = 0.9 quantile of |error|).
+    single_vals, single_cols = add_conformal_error_intervals(
+        fcsts, cs_df, "M", cs_n_windows, n_series, horizon, quantiles=[0.1]
+    )
+    assert single_cols == ["M-ql0.1"]
+    np.testing.assert_allclose(single_vals[:, 1], ref["M-lo-80"])
+
+    # Lower-only quantiles must match lo-60 / lo-40 and stay monotonic (ql0.2 <= ql0.3).
+    lower_vals, lower_cols = add_conformal_error_intervals(
+        fcsts, cs_df, "M", cs_n_windows, n_series, horizon, quantiles=[0.2, 0.3]
+    )
+    assert lower_cols == ["M-ql0.2", "M-ql0.3"]
+    np.testing.assert_allclose(lower_vals[:, 1], ref["M-lo-60"])
+    np.testing.assert_allclose(lower_vals[:, 2], ref["M-lo-40"])
+    assert np.all(lower_vals[:, 1] <= lower_vals[:, 2])
+
+    # Asymmetric mixed quantiles must compute each quantile independently.
+    asym_vals, asym_cols = add_conformal_error_intervals(
+        fcsts, cs_df, "M", cs_n_windows, n_series, horizon, quantiles=[0.1, 0.5, 0.8]
+    )
+    assert asym_cols == ["M-ql0.1", "M-ql0.5", "M-ql0.8"]
+    np.testing.assert_allclose(asym_vals[:, 1], ref["M-lo-80"])
+    np.testing.assert_allclose(asym_vals[:, 2], fcsts.ravel())
+    np.testing.assert_allclose(asym_vals[:, 3], ref["M-hi-60"])
+
+    # Unsorted quantiles must preserve column order and match their true levels.
+    unsorted_vals, unsorted_cols = add_conformal_error_intervals(
+        fcsts, cs_df, "M", cs_n_windows, n_series, horizon, quantiles=[0.1, 0.9, 0.5]
+    )
+    assert unsorted_cols == ["M-ql0.1", "M-ql0.9", "M-ql0.5"]
+    np.testing.assert_allclose(unsorted_vals[:, 1], ref["M-lo-80"])
+    np.testing.assert_allclose(unsorted_vals[:, 2], ref["M-hi-80"])
+    np.testing.assert_allclose(unsorted_vals[:, 3], fcsts.ravel())
