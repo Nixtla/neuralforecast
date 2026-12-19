@@ -628,9 +628,10 @@ def add_conformal_error_intervals(
     scores = scores.transpose(1, 0, 2)
     # restrict scores to horizon
     scores = scores[:, :, :horizon]
+    error_quantiles = [1 - q if q < 0.5 else q for q in cuts]
     scores_quantiles = np.quantile(
         scores,
-        cuts,
+        error_quantiles,
         axis=0,
     )
     scores_quantiles = scores_quantiles.reshape(len(cuts), -1)
@@ -645,7 +646,7 @@ def add_conformal_error_intervals(
     scores_quantiles_ls = []
     for i, q in enumerate(cuts):
         if q < 0.5:
-            scores_quantiles_ls.append(mean - scores_quantiles[::-1][i])
+            scores_quantiles_ls.append(mean - scores_quantiles[i])
         elif q > 0.5:
             scores_quantiles_ls.append(mean + scores_quantiles[i])
         else:
