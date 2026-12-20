@@ -54,9 +54,174 @@ from .models.xlstm import xLSTM
 from .models.xlinear import XLinear
 
 
-class AutoRNN(BaseAuto):
+def _make_auto(
+    model_cls, default_config, kind="univariate", loss=None, valid_loss=None
+):
+    """Create an Auto class with kind-specific config and per-class defaults."""
+    if kind not in {"univariate", "multivariate", "recurrent"}:
+        raise ValueError(f"Unknown Auto model kind: {kind}")
 
-    default_config = {
+    # Stateful defaults are created in the factory so each class owns its instances.
+    if loss is None:
+        loss = MAE()
+    search_alg = BasicVariantGenerator(random_state=1)
+
+    if kind == "multivariate":
+
+        class AutoModel(BaseAuto):
+            def __init__(
+                self,
+                h,
+                n_series,
+                loss=loss,
+                valid_loss=valid_loss,
+                config=None,
+                search_alg=search_alg,
+                num_samples=10,
+                time_budget=None,
+                refit_with_val=False,
+                cpus=None,
+                gpus=None,
+                verbose=False,
+                alias=None,
+                backend="ray",
+                callbacks=None,
+                ray_options=None,
+                optuna_options=None,
+            ):
+                if config is None:
+                    config = self.get_default_config(
+                        h=h, backend=backend, n_series=n_series
+                    )
+
+                if backend == "ray":
+                    config["n_series"] = n_series
+                elif backend == "optuna":
+                    mock_trial = MockTrial()
+                    if (
+                        "n_series" in config(mock_trial)
+                        and config(mock_trial)["n_series"] != n_series
+                    ) or ("n_series" not in config(mock_trial)):
+                        raise Exception(f"config needs 'n_series': {n_series}")
+
+                super().__init__(
+                    cls_model=model_cls,
+                    h=h,
+                    loss=loss,
+                    valid_loss=valid_loss,
+                    config=config,
+                    search_alg=search_alg,
+                    num_samples=num_samples,
+                    time_budget=time_budget,
+                    refit_with_val=refit_with_val,
+                    cpus=cpus,
+                    gpus=gpus,
+                    verbose=verbose,
+                    alias=alias,
+                    backend=backend,
+                    callbacks=callbacks,
+                    ray_options=ray_options,
+                    optuna_options=optuna_options,
+                )
+
+            @classmethod
+            def get_default_config(cls, h, backend, n_series):
+                config = cls.default_config.copy()
+                config["input_size"] = tune.choice(
+                    [h * x for x in config["input_size_multiplier"]]
+                )
+                config["step_size"] = tune.choice([1, h])
+                del config["input_size_multiplier"]
+                if backend == "optuna":
+                    config["n_series"] = n_series
+                    config = cls._ray_config_to_optuna(config)
+                return config
+
+    else:
+
+        class AutoModel(BaseAuto):
+            def __init__(
+                self,
+                h,
+                loss=loss,
+                valid_loss=valid_loss,
+                config=None,
+                search_alg=search_alg,
+                num_samples=10,
+                time_budget=None,
+                refit_with_val=False,
+                cpus=None,
+                gpus=None,
+                verbose=False,
+                alias=None,
+                backend="ray",
+                callbacks=None,
+                ray_options=None,
+                optuna_options=None,
+            ):
+                if config is None:
+                    config = self.get_default_config(h=h, backend=backend)
+
+                super().__init__(
+                    cls_model=model_cls,
+                    h=h,
+                    loss=loss,
+                    valid_loss=valid_loss,
+                    config=config,
+                    search_alg=search_alg,
+                    num_samples=num_samples,
+                    time_budget=time_budget,
+                    refit_with_val=refit_with_val,
+                    cpus=cpus,
+                    gpus=gpus,
+                    verbose=verbose,
+                    alias=alias,
+                    backend=backend,
+                    callbacks=callbacks,
+                    ray_options=ray_options,
+                    optuna_options=optuna_options,
+                )
+
+            @classmethod
+            def get_default_config(cls, h, backend, n_series=None):
+                config = cls.default_config.copy()
+                config["input_size"] = tune.choice(
+                    [h * x for x in config["input_size_multiplier"]]
+                )
+                if kind == "recurrent":
+                    config["inference_input_size"] = tune.choice(
+                        [
+                            h * x
+                            for x in config["inference_input_size_multiplier"]
+                        ]
+                    )
+                    del (
+                        config["input_size_multiplier"],
+                        config["inference_input_size_multiplier"],
+                    )
+                else:
+                    config["step_size"] = tune.choice([1, h])
+                    del config["input_size_multiplier"]
+                if backend == "optuna":
+                    config = cls._ray_config_to_optuna(config)
+                return config
+
+    name = f"Auto{model_cls.__name__}"
+    AutoModel.default_config = default_config
+    AutoModel.__name__ = name
+    AutoModel.__qualname__ = name
+    AutoModel.__module__ = __name__
+    for method_name in ("__init__", "get_default_config"):
+        method = AutoModel.__dict__[method_name]
+        if isinstance(method, classmethod):
+            method = method.__func__
+        method.__qualname__ = f"{name}.{method_name}"
+    return AutoModel
+
+
+AutoRNN = _make_auto(
+    RNN,
+    {
         "input_size_multiplier": [-1, 4, 16, 64],
         "inference_input_size_multiplier": [-1],
         "h": None,
@@ -69,69 +234,14 @@ class AutoRNN(BaseAuto):
         "batch_size": tune.choice([16, 32]),
         "loss": None,
         "random_seed": tune.randint(1, 20),
-    }
-    def __init__(
-        self,
-        h,
-        loss=MAE(),
-        valid_loss=None,
-        config=None,
-        search_alg=BasicVariantGenerator(random_state=1),
-        num_samples=10,
-        time_budget=None,
-        refit_with_val=False,
-        cpus=None,
-        gpus=None,
-        verbose=False,
-        alias=None,
-        backend="ray",
-        callbacks=None,
-        ray_options=None,
-        optuna_options=None,
-    ):
-        # Define search space, input/output sizes
-        if config is None:
-            config = self.get_default_config(h=h, backend=backend)
-
-        super(AutoRNN, self).__init__(
-            cls_model=RNN,
-            h=h,
-            loss=loss,
-            valid_loss=valid_loss,
-            config=config,
-            search_alg=search_alg,
-            num_samples=num_samples,
-            time_budget=time_budget,
-            refit_with_val=refit_with_val,
-            cpus=cpus,
-            gpus=gpus,
-            verbose=verbose,
-            alias=alias,
-            backend=backend,
-            callbacks=callbacks,
-            ray_options=ray_options,
-            optuna_options=optuna_options,
-        )
-
-    @classmethod
-    def get_default_config(cls, h, backend, n_series=None):
-        config = cls.default_config.copy()
-        config["input_size"] = tune.choice(
-            [h * x for x in config["input_size_multiplier"]]
-        )
-        config["inference_input_size"] = tune.choice(
-            [h * x for x in config["inference_input_size_multiplier"]]
-        )
-        del config["input_size_multiplier"], config["inference_input_size_multiplier"]
-        if backend == "optuna":
-            config = cls._ray_config_to_optuna(config)
-
-        return config
+    },
+    kind="recurrent",
+)
 
 
-class AutoLSTM(BaseAuto):
-
-    default_config = {
+AutoLSTM = _make_auto(
+    LSTM,
+    {
         "input_size_multiplier": [-1, 4, 16, 64],
         "inference_input_size_multiplier": [-1],
         "h": None,
@@ -144,71 +254,14 @@ class AutoLSTM(BaseAuto):
         "batch_size": tune.choice([16, 32]),
         "loss": None,
         "random_seed": tune.randint(1, 20),
-    }
-
-    def __init__(
-        self,
-        h,
-        loss=MAE(),
-        valid_loss=None,
-        config=None,
-        search_alg=BasicVariantGenerator(random_state=1),
-        num_samples=10,
-        time_budget=None,
-        refit_with_val=False,
-        cpus=None,
-        gpus=None,
-        verbose=False,
-        alias=None,
-        backend="ray",
-        callbacks=None,
-        ray_options=None,
-        optuna_options=None,
-    ):
-
-        # Define search space, input/output sizes
-        if config is None:
-            config = self.get_default_config(h=h, backend=backend)
-
-        super(AutoLSTM, self).__init__(
-            cls_model=LSTM,
-            h=h,
-            loss=loss,
-            valid_loss=valid_loss,
-            config=config,
-            search_alg=search_alg,
-            num_samples=num_samples,
-            time_budget=time_budget,
-            refit_with_val=refit_with_val,
-            cpus=cpus,
-            gpus=gpus,
-            verbose=verbose,
-            alias=alias,
-            backend=backend,
-            callbacks=callbacks,
-            ray_options=ray_options,
-            optuna_options=optuna_options,
-        )
-
-    @classmethod
-    def get_default_config(cls, h, backend, n_series=None):
-        config = cls.default_config.copy()
-        config["input_size"] = tune.choice(
-            [h * x for x in config["input_size_multiplier"]]
-        )
-        config["inference_input_size"] = tune.choice(
-            [h * x for x in config["inference_input_size_multiplier"]]
-        )
-        del config["input_size_multiplier"], config["inference_input_size_multiplier"]
-        if backend == "optuna":
-            config = cls._ray_config_to_optuna(config)
-
-        return config
+    },
+    kind="recurrent",
+)
 
 
-class AutoGRU(BaseAuto):
-
-    default_config = {
+AutoGRU = _make_auto(
+    GRU,
+    {
         "input_size_multiplier": [-1, 4, 16, 64],
         "inference_input_size_multiplier": [-1],
         "h": None,
@@ -221,71 +274,14 @@ class AutoGRU(BaseAuto):
         "batch_size": tune.choice([16, 32]),
         "loss": None,
         "random_seed": tune.randint(1, 20),
-    }
-
-    def __init__(
-        self,
-        h,
-        loss=MAE(),
-        valid_loss=None,
-        config=None,
-        search_alg=BasicVariantGenerator(random_state=1),
-        num_samples=10,
-        time_budget=None,
-        refit_with_val=False,
-        cpus=None,
-        gpus=None,
-        verbose=False,
-        alias=None,
-        backend="ray",
-        callbacks=None,
-        ray_options=None,
-        optuna_options=None,
-    ):
-
-        # Define search space, input/output sizes
-        if config is None:
-            config = self.get_default_config(h=h, backend=backend)
-
-        super(AutoGRU, self).__init__(
-            cls_model=GRU,
-            h=h,
-            loss=loss,
-            valid_loss=valid_loss,
-            config=config,
-            search_alg=search_alg,
-            num_samples=num_samples,
-            time_budget=time_budget,
-            refit_with_val=refit_with_val,
-            cpus=cpus,
-            gpus=gpus,
-            verbose=verbose,
-            alias=alias,
-            backend=backend,
-            callbacks=callbacks,
-            ray_options=ray_options,
-            optuna_options=optuna_options,
-        )
-
-    @classmethod
-    def get_default_config(cls, h, backend, n_series=None):
-        config = cls.default_config.copy()
-        config["input_size"] = tune.choice(
-            [h * x for x in config["input_size_multiplier"]]
-        )
-        config["inference_input_size"] = tune.choice(
-            [h * x for x in config["inference_input_size_multiplier"]]
-        )
-        del config["input_size_multiplier"], config["inference_input_size_multiplier"]
-        if backend == "optuna":
-            config = cls._ray_config_to_optuna(config)
-
-        return config
+    },
+    kind="recurrent",
+)
 
 
-class AutoTCN(BaseAuto):
-
-    default_config = {
+AutoTCN = _make_auto(
+    TCN,
+    {
         "input_size_multiplier": [-1, 4, 16, 64],
         "inference_input_size_multiplier": [-1],
         "h": None,
@@ -297,71 +293,14 @@ class AutoTCN(BaseAuto):
         "batch_size": tune.choice([16, 32]),
         "loss": None,
         "random_seed": tune.randint(1, 20),
-    }
-
-    def __init__(
-        self,
-        h,
-        loss=MAE(),
-        valid_loss=None,
-        config=None,
-        search_alg=BasicVariantGenerator(random_state=1),
-        num_samples=10,
-        time_budget=None,
-        refit_with_val=False,
-        cpus=None,
-        gpus=None,
-        verbose=False,
-        alias=None,
-        backend="ray",
-        callbacks=None,
-        ray_options=None,
-        optuna_options=None,
-    ):
-
-        # Define search space, input/output sizes
-        if config is None:
-            config = self.get_default_config(h=h, backend=backend)
-
-        super(AutoTCN, self).__init__(
-            cls_model=TCN,
-            h=h,
-            loss=loss,
-            valid_loss=valid_loss,
-            config=config,
-            search_alg=search_alg,
-            num_samples=num_samples,
-            time_budget=time_budget,
-            refit_with_val=refit_with_val,
-            cpus=cpus,
-            gpus=gpus,
-            verbose=verbose,
-            alias=alias,
-            backend=backend,
-            callbacks=callbacks,
-            ray_options=ray_options,
-            optuna_options=optuna_options,
-        )
-
-    @classmethod
-    def get_default_config(cls, h, backend, n_series=None):
-        config = cls.default_config.copy()
-        config["input_size"] = tune.choice(
-            [h * x for x in config["input_size_multiplier"]]
-        )
-        config["inference_input_size"] = tune.choice(
-            [h * x for x in config["inference_input_size_multiplier"]]
-        )
-        del config["input_size_multiplier"], config["inference_input_size_multiplier"]
-        if backend == "optuna":
-            config = cls._ray_config_to_optuna(config)
-
-        return config
+    },
+    kind="recurrent",
+)
 
 
-class AutoDeepAR(BaseAuto):
-
-    default_config = {
+AutoDeepAR = _make_auto(
+    DeepAR,
+    {
         "input_size_multiplier": [1, 2, 3, 4, 5],
         "h": None,
         "lstm_hidden_size": tune.choice([32, 64, 128, 256]),
@@ -374,71 +313,17 @@ class AutoDeepAR(BaseAuto):
         "windows_batch_size": tune.choice([128, 256, 512, 1024]),
         "loss": None,
         "random_seed": tune.randint(1, 20),
-    }
-
-    def __init__(
-        self,
-        h,
-        loss=DistributionLoss(
+    },
+    loss=DistributionLoss(
             distribution="StudentT", level=[80, 90], return_params=False
         ),
-        valid_loss=MQLoss(level=[80, 90]),
-        config=None,
-        search_alg=BasicVariantGenerator(random_state=1),
-        num_samples=10,
-        time_budget=None,
-        refit_with_val=False,
-        cpus=None,
-        gpus=None,
-        verbose=False,
-        alias=None,
-        backend="ray",
-        callbacks=None,
-        ray_options=None,
-        optuna_options=None,
-    ):
-
-        # Define search space, input/output sizes
-        if config is None:
-            config = self.get_default_config(h=h, backend=backend)
-
-        super(AutoDeepAR, self).__init__(
-            cls_model=DeepAR,
-            h=h,
-            loss=loss,
-            valid_loss=valid_loss,
-            config=config,
-            search_alg=search_alg,
-            num_samples=num_samples,
-            time_budget=time_budget,
-            refit_with_val=refit_with_val,
-            cpus=cpus,
-            gpus=gpus,
-            verbose=verbose,
-            alias=alias,
-            backend=backend,
-            callbacks=callbacks,
-            ray_options=ray_options,
-            optuna_options=optuna_options,
-        )
-
-    @classmethod
-    def get_default_config(cls, h, backend, n_series=None):
-        config = cls.default_config.copy()
-        config["input_size"] = tune.choice(
-            [h * x for x in config["input_size_multiplier"]]
-        )
-        config["step_size"] = tune.choice([1, h])
-        del config["input_size_multiplier"]
-        if backend == "optuna":
-            config = cls._ray_config_to_optuna(config)
-
-        return config
+    valid_loss=MQLoss(level=[80, 90]),
+)
 
 
-class AutoDilatedRNN(BaseAuto):
-
-    default_config = {
+AutoDilatedRNN = _make_auto(
+    DilatedRNN,
+    {
         "input_size_multiplier": [-1, 4, 16, 64],
         "inference_input_size_multiplier": [-1],
         "h": None,
@@ -452,71 +337,14 @@ class AutoDilatedRNN(BaseAuto):
         "batch_size": tune.choice([16, 32]),
         "loss": None,
         "random_seed": tune.randint(1, 20),
-    }
-
-    def __init__(
-        self,
-        h,
-        loss=MAE(),
-        valid_loss=None,
-        config=None,
-        search_alg=BasicVariantGenerator(random_state=1),
-        num_samples=10,
-        time_budget=None,
-        refit_with_val=False,
-        cpus=None,
-        gpus=None,
-        verbose=False,
-        alias=None,
-        backend="ray",
-        callbacks=None,
-        ray_options=None,
-        optuna_options=None,
-    ):
-
-        # Define search space, input/output sizes
-        if config is None:
-            config = self.get_default_config(h=h, backend=backend)
-
-        super(AutoDilatedRNN, self).__init__(
-            cls_model=DilatedRNN,
-            h=h,
-            loss=loss,
-            valid_loss=valid_loss,
-            config=config,
-            search_alg=search_alg,
-            num_samples=num_samples,
-            time_budget=time_budget,
-            refit_with_val=refit_with_val,
-            cpus=cpus,
-            gpus=gpus,
-            verbose=verbose,
-            alias=alias,
-            backend=backend,
-            callbacks=callbacks,
-            ray_options=ray_options,
-            optuna_options=optuna_options,
-        )
-
-    @classmethod
-    def get_default_config(cls, h, backend, n_series=None):
-        config = cls.default_config.copy()
-        config["input_size"] = tune.choice(
-            [h * x for x in config["input_size_multiplier"]]
-        )
-        config["inference_input_size"] = tune.choice(
-            [h * x for x in config["inference_input_size_multiplier"]]
-        )
-        del config["input_size_multiplier"], config["inference_input_size_multiplier"]
-        if backend == "optuna":
-            config = cls._ray_config_to_optuna(config)
-
-        return config
+    },
+    kind="recurrent",
+)
 
 
-class AutoBiTCN(BaseAuto):
-
-    default_config = {
+AutoBiTCN = _make_auto(
+    BiTCN,
+    {
         "input_size_multiplier": [1, 2, 3, 4, 5],
         "h": None,
         "hidden_size": tune.choice([16, 32]),
@@ -528,69 +356,13 @@ class AutoBiTCN(BaseAuto):
         "windows_batch_size": tune.choice([128, 256, 512, 1024]),
         "loss": None,
         "random_seed": tune.randint(1, 20),
-    }
-
-    def __init__(
-        self,
-        h,
-        loss=MAE(),
-        valid_loss=None,
-        config=None,
-        search_alg=BasicVariantGenerator(random_state=1),
-        num_samples=10,
-        time_budget=None,
-        refit_with_val=False,
-        cpus=None,
-        gpus=None,
-        verbose=False,
-        alias=None,
-        backend="ray",
-        callbacks=None,
-        ray_options=None,
-        optuna_options=None,
-    ):
-
-        # Define search space, input/output sizes
-        if config is None:
-            config = self.get_default_config(h=h, backend=backend)
-
-        super(AutoBiTCN, self).__init__(
-            cls_model=BiTCN,
-            h=h,
-            loss=loss,
-            valid_loss=valid_loss,
-            config=config,
-            search_alg=search_alg,
-            num_samples=num_samples,
-            time_budget=time_budget,
-            refit_with_val=refit_with_val,
-            cpus=cpus,
-            gpus=gpus,
-            verbose=verbose,
-            alias=alias,
-            backend=backend,
-            callbacks=callbacks,
-            ray_options=ray_options,
-            optuna_options=optuna_options,
-        )
-
-    @classmethod
-    def get_default_config(cls, h, backend, n_series=None):
-        config = cls.default_config.copy()
-        config["input_size"] = tune.choice(
-            [h * x for x in config["input_size_multiplier"]]
-        )
-        config["step_size"] = tune.choice([1, h])
-        del config["input_size_multiplier"]
-        if backend == "optuna":
-            config = cls._ray_config_to_optuna(config)
-
-        return config
+    },
+)
 
 
-class AutoxLSTM(BaseAuto):
-
-    default_config = {
+AutoxLSTM = _make_auto(
+    xLSTM,
+    {
         "input_size_multiplier": [1, 2, 3, 4, 5],
         "h": None,
         "encoder_hidden_size": tune.choice([16, 32, 64, 128]),
@@ -604,69 +376,13 @@ class AutoxLSTM(BaseAuto):
         "windows_batch_size": tune.choice([128, 256, 512, 1024]),
         "loss": None,
         "random_seed": tune.randint(1, 20),
-    }
-
-    def __init__(
-        self,
-        h,
-        loss=MAE(),
-        valid_loss=None,
-        config=None,
-        search_alg=BasicVariantGenerator(random_state=1),
-        num_samples=10,
-        time_budget=None,
-        refit_with_val=False,
-        cpus=None,
-        gpus=None,
-        verbose=False,
-        alias=None,
-        backend="ray",
-        callbacks=None,
-        ray_options=None,
-        optuna_options=None,
-    ):
-
-        # Define search space, input/output sizes
-        if config is None:
-            config = self.get_default_config(h=h, backend=backend)
-
-        super(AutoxLSTM, self).__init__(
-            cls_model=xLSTM,
-            h=h,
-            loss=loss,
-            valid_loss=valid_loss,
-            config=config,
-            search_alg=search_alg,
-            num_samples=num_samples,
-            time_budget=time_budget,
-            refit_with_val=refit_with_val,
-            cpus=cpus,
-            gpus=gpus,
-            verbose=verbose,
-            alias=alias,
-            backend=backend,
-            callbacks=callbacks,
-            ray_options=ray_options,
-            optuna_options=optuna_options,
-        )
-
-    @classmethod
-    def get_default_config(cls, h, backend, n_series=None):
-        config = cls.default_config.copy()
-        config["input_size"] = tune.choice(
-            [h * x for x in config["input_size_multiplier"]]
-        )
-        config["step_size"] = tune.choice([1, h])
-        del config["input_size_multiplier"]
-        if backend == "optuna":
-            config = cls._ray_config_to_optuna(config)
-
-        return config
+    },
+)
 
 
-class AutoMLP(BaseAuto):
-
-    default_config = {
+AutoMLP = _make_auto(
+    MLP,
+    {
         "input_size_multiplier": [1, 2, 3, 4, 5],
         "h": None,
         "hidden_size": tune.choice([256, 512, 1024]),
@@ -678,69 +394,13 @@ class AutoMLP(BaseAuto):
         "windows_batch_size": tune.choice([128, 256, 512, 1024]),
         "loss": None,
         "random_seed": tune.randint(1, 20),
-    }
-
-    def __init__(
-        self,
-        h,
-        loss=MAE(),
-        valid_loss=None,
-        config=None,
-        search_alg=BasicVariantGenerator(random_state=1),
-        num_samples=10,
-        time_budget=None,
-        refit_with_val=False,
-        cpus=None,
-        gpus=None,
-        verbose=False,
-        alias=None,
-        backend="ray",
-        callbacks=None,
-        ray_options=None,
-        optuna_options=None,
-    ):
-
-        # Define search space, input/output sizes
-        if config is None:
-            config = self.get_default_config(h=h, backend=backend)
-
-        super(AutoMLP, self).__init__(
-            cls_model=MLP,
-            h=h,
-            loss=loss,
-            valid_loss=valid_loss,
-            config=config,
-            search_alg=search_alg,
-            num_samples=num_samples,
-            time_budget=time_budget,
-            refit_with_val=refit_with_val,
-            cpus=cpus,
-            gpus=gpus,
-            verbose=verbose,
-            alias=alias,
-            backend=backend,
-            callbacks=callbacks,
-            ray_options=ray_options,
-            optuna_options=optuna_options,
-        )
-
-    @classmethod
-    def get_default_config(cls, h, backend, n_series=None):
-        config = cls.default_config.copy()
-        config["input_size"] = tune.choice(
-            [h * x for x in config["input_size_multiplier"]]
-        )
-        config["step_size"] = tune.choice([1, h])
-        del config["input_size_multiplier"]
-        if backend == "optuna":
-            config = cls._ray_config_to_optuna(config)
-
-        return config
+    },
+)
 
 
-class AutoNBEATS(BaseAuto):
-
-    default_config = {
+AutoNBEATS = _make_auto(
+    NBEATS,
+    {
         "input_size_multiplier": [1, 2, 3, 4, 5],
         "h": None,
         "learning_rate": tune.loguniform(1e-4, 1e-1),
@@ -750,69 +410,13 @@ class AutoNBEATS(BaseAuto):
         "windows_batch_size": tune.choice([128, 256, 512, 1024]),
         "loss": None,
         "random_seed": tune.randint(1, 20),
-    }
-
-    def __init__(
-        self,
-        h,
-        loss=MAE(),
-        valid_loss=None,
-        config=None,
-        search_alg=BasicVariantGenerator(random_state=1),
-        num_samples=10,
-        time_budget=None,
-        refit_with_val=False,
-        cpus=None,
-        gpus=None,
-        verbose=False,
-        alias=None,
-        backend="ray",
-        callbacks=None,
-        ray_options=None,
-        optuna_options=None,
-    ):
-
-        # Define search space, input/output sizes
-        if config is None:
-            config = self.get_default_config(h=h, backend=backend)
-
-        super(AutoNBEATS, self).__init__(
-            cls_model=NBEATS,
-            h=h,
-            loss=loss,
-            valid_loss=valid_loss,
-            config=config,
-            search_alg=search_alg,
-            num_samples=num_samples,
-            time_budget=time_budget,
-            refit_with_val=refit_with_val,
-            cpus=cpus,
-            gpus=gpus,
-            verbose=verbose,
-            alias=alias,
-            backend=backend,
-            callbacks=callbacks,
-            ray_options=ray_options,
-            optuna_options=optuna_options,
-        )
-
-    @classmethod
-    def get_default_config(cls, h, backend, n_series=None):
-        config = cls.default_config.copy()
-        config["input_size"] = tune.choice(
-            [h * x for x in config["input_size_multiplier"]]
-        )
-        config["step_size"] = tune.choice([1, h])
-        del config["input_size_multiplier"]
-        if backend == "optuna":
-            config = cls._ray_config_to_optuna(config)
-
-        return config
+    },
+)
 
 
-class AutoNBEATSx(BaseAuto):
-
-    default_config = {
+AutoNBEATSx = _make_auto(
+    NBEATSx,
+    {
         "input_size_multiplier": [1, 2, 3, 4, 5],
         "h": None,
         "learning_rate": tune.loguniform(1e-4, 1e-1),
@@ -822,69 +426,13 @@ class AutoNBEATSx(BaseAuto):
         "windows_batch_size": tune.choice([128, 256, 512, 1024]),
         "loss": None,
         "random_seed": tune.randint(1, 20),
-    }
-
-    def __init__(
-        self,
-        h,
-        loss=MAE(),
-        valid_loss=None,
-        config=None,
-        search_alg=BasicVariantGenerator(random_state=1),
-        num_samples=10,
-        time_budget=None,
-        refit_with_val=False,
-        cpus=None,
-        gpus=None,
-        verbose=False,
-        alias=None,
-        backend="ray",
-        callbacks=None,
-        ray_options=None,
-        optuna_options=None,
-    ):
-
-        # Define search space, input/output sizes
-        if config is None:
-            config = self.get_default_config(h=h, backend=backend)
-
-        super(AutoNBEATSx, self).__init__(
-            cls_model=NBEATSx,
-            h=h,
-            loss=loss,
-            valid_loss=valid_loss,
-            config=config,
-            search_alg=search_alg,
-            num_samples=num_samples,
-            time_budget=time_budget,
-            refit_with_val=refit_with_val,
-            cpus=cpus,
-            gpus=gpus,
-            verbose=verbose,
-            alias=alias,
-            backend=backend,
-            callbacks=callbacks,
-            ray_options=ray_options,
-            optuna_options=optuna_options,
-        )
-
-    @classmethod
-    def get_default_config(cls, h, backend, n_series=None):
-        config = cls.default_config.copy()
-        config["input_size"] = tune.choice(
-            [h * x for x in config["input_size_multiplier"]]
-        )
-        config["step_size"] = tune.choice([1, h])
-        del config["input_size_multiplier"]
-        if backend == "optuna":
-            config = cls._ray_config_to_optuna(config)
-
-        return config
+    },
+)
 
 
-class AutoNHITS(BaseAuto):
-
-    default_config = {
+AutoNHITS = _make_auto(
+    NHITS,
+    {
         "input_size_multiplier": [1, 2, 3, 4, 5],
         "h": None,
         "n_pool_kernel_size": tune.choice(
@@ -907,69 +455,13 @@ class AutoNHITS(BaseAuto):
         "windows_batch_size": tune.choice([128, 256, 512, 1024]),
         "loss": None,
         "random_seed": tune.randint(lower=1, upper=20),
-    }
-
-    def __init__(
-        self,
-        h,
-        loss=MAE(),
-        valid_loss=None,
-        config=None,
-        search_alg=BasicVariantGenerator(random_state=1),
-        num_samples=10,
-        time_budget=None,
-        refit_with_val=False,
-        cpus=None,
-        gpus=None,
-        verbose=False,
-        alias=None,
-        backend="ray",
-        callbacks=None,
-        ray_options=None,
-        optuna_options=None,
-    ):
-
-        # Define search space, input/output sizes
-        if config is None:
-            config = self.get_default_config(h=h, backend=backend)
-
-        super(AutoNHITS, self).__init__(
-            cls_model=NHITS,
-            h=h,
-            loss=loss,
-            valid_loss=valid_loss,
-            config=config,
-            search_alg=search_alg,
-            num_samples=num_samples,
-            time_budget=time_budget,
-            refit_with_val=refit_with_val,
-            cpus=cpus,
-            gpus=gpus,
-            verbose=verbose,
-            alias=alias,
-            backend=backend,
-            callbacks=callbacks,
-            ray_options=ray_options,
-            optuna_options=optuna_options,
-        )
-
-    @classmethod
-    def get_default_config(cls, h, backend, n_series=None):
-        config = cls.default_config.copy()
-        config["input_size"] = tune.choice(
-            [h * x for x in config["input_size_multiplier"]]
-        )
-        config["step_size"] = tune.choice([1, h])
-        del config["input_size_multiplier"]
-        if backend == "optuna":
-            config = cls._ray_config_to_optuna(config)
-
-        return config
+    },
+)
 
 
-class AutoDLinear(BaseAuto):
-
-    default_config = {
+AutoDLinear = _make_auto(
+    DLinear,
+    {
         "input_size_multiplier": [1, 2, 3, 4, 5],
         "h": None,
         "moving_avg_window": tune.choice([11, 25, 51]),
@@ -980,69 +472,13 @@ class AutoDLinear(BaseAuto):
         "windows_batch_size": tune.choice([128, 256, 512, 1024]),
         "loss": None,
         "random_seed": tune.randint(lower=1, upper=20),
-    }
-
-    def __init__(
-        self,
-        h,
-        loss=MAE(),
-        valid_loss=None,
-        config=None,
-        search_alg=BasicVariantGenerator(random_state=1),
-        num_samples=10,
-        time_budget=None,
-        refit_with_val=False,
-        cpus=None,
-        gpus=None,
-        verbose=False,
-        alias=None,
-        backend="ray",
-        callbacks=None,
-        ray_options=None,
-        optuna_options=None,
-    ):
-
-        # Define search space, input/output sizes
-        if config is None:
-            config = self.get_default_config(h=h, backend=backend)
-
-        super(AutoDLinear, self).__init__(
-            cls_model=DLinear,
-            h=h,
-            loss=loss,
-            valid_loss=valid_loss,
-            config=config,
-            search_alg=search_alg,
-            num_samples=num_samples,
-            time_budget=time_budget,
-            refit_with_val=refit_with_val,
-            cpus=cpus,
-            gpus=gpus,
-            verbose=verbose,
-            alias=alias,
-            backend=backend,
-            callbacks=callbacks,
-            ray_options=ray_options,
-            optuna_options=optuna_options,
-        )
-
-    @classmethod
-    def get_default_config(cls, h, backend, n_series=None):
-        config = cls.default_config.copy()
-        config["input_size"] = tune.choice(
-            [h * x for x in config["input_size_multiplier"]]
-        )
-        config["step_size"] = tune.choice([1, h])
-        del config["input_size_multiplier"]
-        if backend == "optuna":
-            config = cls._ray_config_to_optuna(config)
-
-        return config
+    },
+)
 
 
-class AutoNLinear(BaseAuto):
-
-    default_config = {
+AutoNLinear = _make_auto(
+    NLinear,
+    {
         "input_size_multiplier": [1, 2, 3, 4, 5],
         "h": None,
         "learning_rate": tune.loguniform(1e-4, 1e-1),
@@ -1052,69 +488,13 @@ class AutoNLinear(BaseAuto):
         "windows_batch_size": tune.choice([128, 256, 512, 1024]),
         "loss": None,
         "random_seed": tune.randint(lower=1, upper=20),
-    }
-
-    def __init__(
-        self,
-        h,
-        loss=MAE(),
-        valid_loss=None,
-        config=None,
-        search_alg=BasicVariantGenerator(random_state=1),
-        num_samples=10,
-        time_budget=None,
-        refit_with_val=False,
-        cpus=None,
-        gpus=None,
-        verbose=False,
-        alias=None,
-        backend="ray",
-        callbacks=None,
-        ray_options=None,
-        optuna_options=None,
-    ):
-
-        # Define search space, input/output sizes
-        if config is None:
-            config = self.get_default_config(h=h, backend=backend)
-
-        super(AutoNLinear, self).__init__(
-            cls_model=NLinear,
-            h=h,
-            loss=loss,
-            valid_loss=valid_loss,
-            config=config,
-            search_alg=search_alg,
-            num_samples=num_samples,
-            time_budget=time_budget,
-            refit_with_val=refit_with_val,
-            cpus=cpus,
-            gpus=gpus,
-            verbose=verbose,
-            alias=alias,
-            backend=backend,
-            callbacks=callbacks,
-            ray_options=ray_options,
-            optuna_options=optuna_options,
-        )
-
-    @classmethod
-    def get_default_config(cls, h, backend, n_series=None):
-        config = cls.default_config.copy()
-        config["input_size"] = tune.choice(
-            [h * x for x in config["input_size_multiplier"]]
-        )
-        config["step_size"] = tune.choice([1, h])
-        del config["input_size_multiplier"]
-        if backend == "optuna":
-            config = cls._ray_config_to_optuna(config)
-
-        return config
+    },
+)
 
 
-class AutoTiDE(BaseAuto):
-
-    default_config = {
+AutoTiDE = _make_auto(
+    TiDE,
+    {
         "input_size_multiplier": [1, 2, 3, 4, 5],
         "h": None,
         "hidden_size": tune.choice([256, 512, 1024]),
@@ -1132,69 +512,13 @@ class AutoTiDE(BaseAuto):
         "windows_batch_size": tune.choice([128, 256, 512, 1024]),
         "loss": None,
         "random_seed": tune.randint(lower=1, upper=20),
-    }
-
-    def __init__(
-        self,
-        h,
-        loss=MAE(),
-        valid_loss=None,
-        config=None,
-        search_alg=BasicVariantGenerator(random_state=1),
-        num_samples=10,
-        time_budget=None,
-        refit_with_val=False,
-        cpus=None,
-        gpus=None,
-        verbose=False,
-        alias=None,
-        backend="ray",
-        callbacks=None,
-        ray_options=None,
-        optuna_options=None,
-    ):
-
-        # Define search space, input/output sizes
-        if config is None:
-            config = self.get_default_config(h=h, backend=backend)
-
-        super(AutoTiDE, self).__init__(
-            cls_model=TiDE,
-            h=h,
-            loss=loss,
-            valid_loss=valid_loss,
-            config=config,
-            search_alg=search_alg,
-            num_samples=num_samples,
-            time_budget=time_budget,
-            refit_with_val=refit_with_val,
-            cpus=cpus,
-            gpus=gpus,
-            verbose=verbose,
-            alias=alias,
-            backend=backend,
-            callbacks=callbacks,
-            ray_options=ray_options,
-            optuna_options=optuna_options,
-        )
-
-    @classmethod
-    def get_default_config(cls, h, backend, n_series=None):
-        config = cls.default_config.copy()
-        config["input_size"] = tune.choice(
-            [h * x for x in config["input_size_multiplier"]]
-        )
-        config["step_size"] = tune.choice([1, h])
-        del config["input_size_multiplier"]
-        if backend == "optuna":
-            config = cls._ray_config_to_optuna(config)
-
-        return config
+    },
+)
 
 
-class AutoDeepNPTS(BaseAuto):
-
-    default_config = {
+AutoDeepNPTS = _make_auto(
+    DeepNPTS,
+    {
         "input_size_multiplier": [1, 2, 3, 4, 5],
         "h": None,
         "hidden_size": tune.choice([16, 32, 64]),
@@ -1207,69 +531,13 @@ class AutoDeepNPTS(BaseAuto):
         "windows_batch_size": tune.choice([128, 256, 512, 1024]),
         "loss": None,
         "random_seed": tune.randint(lower=1, upper=20),
-    }
-
-    def __init__(
-        self,
-        h,
-        loss=MAE(),
-        valid_loss=None,
-        config=None,
-        search_alg=BasicVariantGenerator(random_state=1),
-        num_samples=10,
-        time_budget=None,
-        refit_with_val=False,
-        cpus=None,
-        gpus=None,
-        verbose=False,
-        alias=None,
-        backend="ray",
-        callbacks=None,
-        ray_options=None,
-        optuna_options=None,
-    ):
-
-        # Define search space, input/output sizes
-        if config is None:
-            config = self.get_default_config(h=h, backend=backend)
-
-        super(AutoDeepNPTS, self).__init__(
-            cls_model=DeepNPTS,
-            h=h,
-            loss=loss,
-            valid_loss=valid_loss,
-            config=config,
-            search_alg=search_alg,
-            num_samples=num_samples,
-            time_budget=time_budget,
-            refit_with_val=refit_with_val,
-            cpus=cpus,
-            gpus=gpus,
-            verbose=verbose,
-            alias=alias,
-            backend=backend,
-            callbacks=callbacks,
-            ray_options=ray_options,
-            optuna_options=optuna_options,
-        )
-
-    @classmethod
-    def get_default_config(cls, h, backend, n_series=None):
-        config = cls.default_config.copy()
-        config["input_size"] = tune.choice(
-            [h * x for x in config["input_size_multiplier"]]
-        )
-        config["step_size"] = tune.choice([1, h])
-        del config["input_size_multiplier"]
-        if backend == "optuna":
-            config = cls._ray_config_to_optuna(config)
-
-        return config
+    },
+)
 
 
-class AutoKAN(BaseAuto):
-
-    default_config = {
+AutoKAN = _make_auto(
+    KAN,
+    {
         "input_size_multiplier": [1, 2, 3, 4, 5],
         "h": None,
         "grid_size": tune.choice([5, 10, 15]),
@@ -1282,69 +550,13 @@ class AutoKAN(BaseAuto):
         "windows_batch_size": tune.choice([128, 256, 512, 1024]),
         "loss": None,
         "random_seed": tune.randint(lower=1, upper=20),
-    }
-
-    def __init__(
-        self,
-        h,
-        loss=MAE(),
-        valid_loss=None,
-        config=None,
-        search_alg=BasicVariantGenerator(random_state=1),
-        num_samples=10,
-        time_budget=None,
-        refit_with_val=False,
-        cpus=None,
-        gpus=None,
-        verbose=False,
-        alias=None,
-        backend="ray",
-        callbacks=None,
-        ray_options=None,
-        optuna_options=None,
-    ):
-
-        # Define search space, input/output sizes
-        if config is None:
-            config = self.get_default_config(h=h, backend=backend)
-
-        super(AutoKAN, self).__init__(
-            cls_model=KAN,
-            h=h,
-            loss=loss,
-            valid_loss=valid_loss,
-            config=config,
-            search_alg=search_alg,
-            num_samples=num_samples,
-            time_budget=time_budget,
-            refit_with_val=refit_with_val,
-            cpus=cpus,
-            gpus=gpus,
-            verbose=verbose,
-            alias=alias,
-            backend=backend,
-            callbacks=callbacks,
-            ray_options=ray_options,
-            optuna_options=optuna_options,
-        )
-
-    @classmethod
-    def get_default_config(cls, h, backend, n_series=None):
-        config = cls.default_config.copy()
-        config["input_size"] = tune.choice(
-            [h * x for x in config["input_size_multiplier"]]
-        )
-        config["step_size"] = tune.choice([1, h])
-        del config["input_size_multiplier"]
-        if backend == "optuna":
-            config = cls._ray_config_to_optuna(config)
-
-        return config
+    },
+)
 
 
-class AutoTFT(BaseAuto):
-
-    default_config = {
+AutoTFT = _make_auto(
+    TFT,
+    {
         "input_size_multiplier": [1, 2, 3, 4, 5],
         "h": None,
         "hidden_size": tune.choice([64, 128, 256]),
@@ -1356,69 +568,13 @@ class AutoTFT(BaseAuto):
         "windows_batch_size": tune.choice([128, 256, 512, 1024]),
         "loss": None,
         "random_seed": tune.randint(1, 20),
-    }
-
-    def __init__(
-        self,
-        h,
-        loss=MAE(),
-        valid_loss=None,
-        config=None,
-        search_alg=BasicVariantGenerator(random_state=1),
-        num_samples=10,
-        time_budget=None,
-        refit_with_val=False,
-        cpus=None,
-        gpus=None,
-        verbose=False,
-        alias=None,
-        backend="ray",
-        callbacks=None,
-        ray_options=None,
-        optuna_options=None,
-    ):
-
-        # Define search space, input/output sizes
-        if config is None:
-            config = self.get_default_config(h=h, backend=backend)
-
-        super(AutoTFT, self).__init__(
-            cls_model=TFT,
-            h=h,
-            loss=loss,
-            valid_loss=valid_loss,
-            config=config,
-            search_alg=search_alg,
-            num_samples=num_samples,
-            time_budget=time_budget,
-            refit_with_val=refit_with_val,
-            cpus=cpus,
-            gpus=gpus,
-            verbose=verbose,
-            alias=alias,
-            backend=backend,
-            callbacks=callbacks,
-            ray_options=ray_options,
-            optuna_options=optuna_options,
-        )
-
-    @classmethod
-    def get_default_config(cls, h, backend, n_series=None):
-        config = cls.default_config.copy()
-        config["input_size"] = tune.choice(
-            [h * x for x in config["input_size_multiplier"]]
-        )
-        config["step_size"] = tune.choice([1, h])
-        del config["input_size_multiplier"]
-        if backend == "optuna":
-            config = cls._ray_config_to_optuna(config)
-
-        return config
+    },
+)
 
 
-class AutoVanillaTransformer(BaseAuto):
-
-    default_config = {
+AutoVanillaTransformer = _make_auto(
+    VanillaTransformer,
+    {
         "input_size_multiplier": [1, 2, 3, 4, 5],
         "h": None,
         "hidden_size": tune.choice([64, 128, 256]),
@@ -1430,69 +586,13 @@ class AutoVanillaTransformer(BaseAuto):
         "windows_batch_size": tune.choice([128, 256, 512, 1024]),
         "loss": None,
         "random_seed": tune.randint(1, 20),
-    }
-
-    def __init__(
-        self,
-        h,
-        loss=MAE(),
-        valid_loss=None,
-        config=None,
-        search_alg=BasicVariantGenerator(random_state=1),
-        num_samples=10,
-        time_budget=None,
-        refit_with_val=False,
-        cpus=None,
-        gpus=None,
-        verbose=False,
-        alias=None,
-        backend="ray",
-        callbacks=None,
-        ray_options=None,
-        optuna_options=None,
-    ):
-
-        # Define search space, input/output sizes
-        if config is None:
-            config = self.get_default_config(h=h, backend=backend)
-
-        super(AutoVanillaTransformer, self).__init__(
-            cls_model=VanillaTransformer,
-            h=h,
-            loss=loss,
-            valid_loss=valid_loss,
-            config=config,
-            search_alg=search_alg,
-            num_samples=num_samples,
-            time_budget=time_budget,
-            refit_with_val=refit_with_val,
-            cpus=cpus,
-            gpus=gpus,
-            verbose=verbose,
-            alias=alias,
-            backend=backend,
-            callbacks=callbacks,
-            ray_options=ray_options,
-            optuna_options=optuna_options,
-        )
-
-    @classmethod
-    def get_default_config(cls, h, backend, n_series=None):
-        config = cls.default_config.copy()
-        config["input_size"] = tune.choice(
-            [h * x for x in config["input_size_multiplier"]]
-        )
-        config["step_size"] = tune.choice([1, h])
-        del config["input_size_multiplier"]
-        if backend == "optuna":
-            config = cls._ray_config_to_optuna(config)
-
-        return config
+    },
+)
 
 
-class AutoInformer(BaseAuto):
-
-    default_config = {
+AutoInformer = _make_auto(
+    Informer,
+    {
         "input_size_multiplier": [1, 2, 3, 4, 5],
         "h": None,
         "hidden_size": tune.choice([64, 128, 256]),
@@ -1504,69 +604,13 @@ class AutoInformer(BaseAuto):
         "windows_batch_size": tune.choice([128, 256, 512, 1024]),
         "loss": None,
         "random_seed": tune.randint(1, 20),
-    }
-
-    def __init__(
-        self,
-        h,
-        loss=MAE(),
-        valid_loss=None,
-        config=None,
-        search_alg=BasicVariantGenerator(random_state=1),
-        num_samples=10,
-        time_budget=None,
-        refit_with_val=False,
-        cpus=None,
-        gpus=None,
-        verbose=False,
-        alias=None,
-        backend="ray",
-        callbacks=None,
-        ray_options=None,
-        optuna_options=None,
-    ):
-
-        # Define search space, input/output sizes
-        if config is None:
-            config = self.get_default_config(h=h, backend=backend)
-
-        super(AutoInformer, self).__init__(
-            cls_model=Informer,
-            h=h,
-            loss=loss,
-            valid_loss=valid_loss,
-            config=config,
-            search_alg=search_alg,
-            num_samples=num_samples,
-            time_budget=time_budget,
-            refit_with_val=refit_with_val,
-            cpus=cpus,
-            gpus=gpus,
-            verbose=verbose,
-            alias=alias,
-            backend=backend,
-            callbacks=callbacks,
-            ray_options=ray_options,
-            optuna_options=optuna_options,
-        )
-
-    @classmethod
-    def get_default_config(cls, h, backend, n_series=None):
-        config = cls.default_config.copy()
-        config["input_size"] = tune.choice(
-            [h * x for x in config["input_size_multiplier"]]
-        )
-        config["step_size"] = tune.choice([1, h])
-        del config["input_size_multiplier"]
-        if backend == "optuna":
-            config = cls._ray_config_to_optuna(config)
-
-        return config
+    },
+)
 
 
-class AutoAutoformer(BaseAuto):
-
-    default_config = {
+AutoAutoformer = _make_auto(
+    Autoformer,
+    {
         "input_size_multiplier": [1, 2, 3, 4, 5],
         "h": None,
         "hidden_size": tune.choice([64, 128, 256]),
@@ -1578,69 +622,13 @@ class AutoAutoformer(BaseAuto):
         "windows_batch_size": tune.choice([128, 256, 512, 1024]),
         "loss": None,
         "random_seed": tune.randint(1, 20),
-    }
-
-    def __init__(
-        self,
-        h,
-        loss=MAE(),
-        valid_loss=None,
-        config=None,
-        search_alg=BasicVariantGenerator(random_state=1),
-        num_samples=10,
-        time_budget=None,
-        refit_with_val=False,
-        cpus=None,
-        gpus=None,
-        verbose=False,
-        alias=None,
-        backend="ray",
-        callbacks=None,
-        ray_options=None,
-        optuna_options=None,
-    ):
-
-        # Define search space, input/output sizes
-        if config is None:
-            config = self.get_default_config(h=h, backend=backend)
-
-        super(AutoAutoformer, self).__init__(
-            cls_model=Autoformer,
-            h=h,
-            loss=loss,
-            valid_loss=valid_loss,
-            config=config,
-            search_alg=search_alg,
-            num_samples=num_samples,
-            time_budget=time_budget,
-            refit_with_val=refit_with_val,
-            cpus=cpus,
-            gpus=gpus,
-            verbose=verbose,
-            alias=alias,
-            backend=backend,
-            callbacks=callbacks,
-            ray_options=ray_options,
-            optuna_options=optuna_options,
-        )
-
-    @classmethod
-    def get_default_config(cls, h, backend, n_series=None):
-        config = cls.default_config.copy()
-        config["input_size"] = tune.choice(
-            [h * x for x in config["input_size_multiplier"]]
-        )
-        config["step_size"] = tune.choice([1, h])
-        del config["input_size_multiplier"]
-        if backend == "optuna":
-            config = cls._ray_config_to_optuna(config)
-
-        return config
+    },
+)
 
 
-class AutoFEDformer(BaseAuto):
-
-    default_config = {
+AutoFEDformer = _make_auto(
+    FEDformer,
+    {
         "input_size_multiplier": [1, 2, 3, 4, 5],
         "h": None,
         "hidden_size": tune.choice([64, 128, 256]),
@@ -1651,69 +639,13 @@ class AutoFEDformer(BaseAuto):
         "windows_batch_size": tune.choice([128, 256, 512, 1024]),
         "loss": None,
         "random_seed": tune.randint(1, 20),
-    }
-
-    def __init__(
-        self,
-        h,
-        loss=MAE(),
-        valid_loss=None,
-        config=None,
-        search_alg=BasicVariantGenerator(random_state=1),
-        num_samples=10,
-        time_budget=None,
-        refit_with_val=False,
-        cpus=None,
-        gpus=None,
-        verbose=False,
-        alias=None,
-        backend="ray",
-        callbacks=None,
-        ray_options=None,
-        optuna_options=None,
-    ):
-
-        # Define search space, input/output sizes
-        if config is None:
-            config = self.get_default_config(h=h, backend=backend)
-
-        super(AutoFEDformer, self).__init__(
-            cls_model=FEDformer,
-            h=h,
-            loss=loss,
-            valid_loss=valid_loss,
-            config=config,
-            search_alg=search_alg,
-            num_samples=num_samples,
-            time_budget=time_budget,
-            refit_with_val=refit_with_val,
-            cpus=cpus,
-            gpus=gpus,
-            verbose=verbose,
-            alias=alias,
-            backend=backend,
-            callbacks=callbacks,
-            ray_options=ray_options,
-            optuna_options=optuna_options,
-        )
-
-    @classmethod
-    def get_default_config(cls, h, backend, n_series=None):
-        config = cls.default_config.copy()
-        config["input_size"] = tune.choice(
-            [h * x for x in config["input_size_multiplier"]]
-        )
-        config["step_size"] = tune.choice([1, h])
-        del config["input_size_multiplier"]
-        if backend == "optuna":
-            config = cls._ray_config_to_optuna(config)
-
-        return config
+    },
+)
 
 
-class AutoPatchTST(BaseAuto):
-
-    default_config = {
+AutoPatchTST = _make_auto(
+    PatchTST,
+    {
         "input_size_multiplier": [1, 2, 3],
         "h": None,
         "hidden_size": tune.choice([16, 128, 256]),
@@ -1727,69 +659,13 @@ class AutoPatchTST(BaseAuto):
         "windows_batch_size": tune.choice([128, 256, 512, 1024]),
         "loss": None,
         "random_seed": tune.randint(1, 20),
-    }
-
-    def __init__(
-        self,
-        h,
-        loss=MAE(),
-        valid_loss=None,
-        config=None,
-        search_alg=BasicVariantGenerator(random_state=1),
-        num_samples=10,
-        time_budget=None,
-        refit_with_val=False,
-        cpus=None,
-        gpus=None,
-        verbose=False,
-        alias=None,
-        backend="ray",
-        callbacks=None,
-        ray_options=None,
-        optuna_options=None,
-    ):
-
-        # Define search space, input/output sizes
-        if config is None:
-            config = self.get_default_config(h=h, backend=backend)
-
-        super(AutoPatchTST, self).__init__(
-            cls_model=PatchTST,
-            h=h,
-            loss=loss,
-            valid_loss=valid_loss,
-            config=config,
-            search_alg=search_alg,
-            num_samples=num_samples,
-            time_budget=time_budget,
-            refit_with_val=refit_with_val,
-            cpus=cpus,
-            gpus=gpus,
-            verbose=verbose,
-            alias=alias,
-            backend=backend,
-            callbacks=callbacks,
-            ray_options=ray_options,
-            optuna_options=optuna_options,
-        )
-
-    @classmethod
-    def get_default_config(cls, h, backend, n_series=None):
-        config = cls.default_config.copy()
-        config["input_size"] = tune.choice(
-            [h * x for x in config["input_size_multiplier"]]
-        )
-        config["step_size"] = tune.choice([1, h])
-        del config["input_size_multiplier"]
-        if backend == "optuna":
-            config = cls._ray_config_to_optuna(config)
-
-        return config
+    },
+)
 
 
-class AutoiTransformer(BaseAuto):
-
-    default_config = {
+AutoiTransformer = _make_auto(
+    iTransformer,
+    {
         "input_size_multiplier": [1, 2, 3, 4, 5],
         "h": None,
         "n_series": None,
@@ -1801,86 +677,14 @@ class AutoiTransformer(BaseAuto):
         "batch_size": tune.choice([32, 64, 128, 256]),
         "loss": None,
         "random_seed": tune.randint(1, 20),
-    }
-
-    def __init__(
-        self,
-        h,
-        n_series,
-        loss=MAE(),
-        valid_loss=None,
-        config=None,
-        search_alg=BasicVariantGenerator(random_state=1),
-        num_samples=10,
-        time_budget=None,
-        refit_with_val=False,
-        cpus=None,
-        gpus=None,
-        verbose=False,
-        alias=None,
-        backend="ray",
-        callbacks=None,
-        ray_options=None,
-        optuna_options=None,
-    ):
-
-        # Define search space, input/output sizes
-        if config is None:
-            config = self.get_default_config(h=h, backend=backend, n_series=n_series)
-
-        # Always use n_series from parameters, raise exception with Optuna because we can't enforce it
-        if backend == "ray":
-            config["n_series"] = n_series
-        elif backend == "optuna":
-            mock_trial = MockTrial()
-            if (
-                "n_series" in config(mock_trial)
-                and config(mock_trial)["n_series"] != n_series
-            ) or ("n_series" not in config(mock_trial)):
-                raise Exception(f"config needs 'n_series': {n_series}")
-
-        super(AutoiTransformer, self).__init__(
-            cls_model=iTransformer,
-            h=h,
-            loss=loss,
-            valid_loss=valid_loss,
-            config=config,
-            search_alg=search_alg,
-            num_samples=num_samples,
-            time_budget=time_budget,
-            refit_with_val=refit_with_val,
-            cpus=cpus,
-            gpus=gpus,
-            verbose=verbose,
-            alias=alias,
-            backend=backend,
-            callbacks=callbacks,
-            ray_options=ray_options,
-            optuna_options=optuna_options,
-        )
-
-    @classmethod
-    def get_default_config(cls, h, backend, n_series):
-        config = cls.default_config.copy()
-        config["input_size"] = tune.choice(
-            [h * x for x in config["input_size_multiplier"]]
-        )
-
-        # Rolling windows with step_size=1 or step_size=h
-        # See `BaseWindows` and `BaseRNN`'s create_windows
-        config["step_size"] = tune.choice([1, h])
-        del config["input_size_multiplier"]
-        if backend == "optuna":
-            # Always use n_series from parameters
-            config["n_series"] = n_series
-            config = cls._ray_config_to_optuna(config)
-
-        return config
+    },
+    kind="multivariate",
+)
 
 
-class AutoTimeXer(BaseAuto):
-
-    default_config = {
+AutoTimeXer = _make_auto(
+    TimeXer,
+    {
         "input_size_multiplier": [1, 2, 3, 4, 5],
         "h": None,
         "n_series": None,
@@ -1892,86 +696,14 @@ class AutoTimeXer(BaseAuto):
         "batch_size": tune.choice([32, 64, 128, 256]),
         "loss": None,
         "random_seed": tune.randint(1, 20),
-    }
-
-    def __init__(
-        self,
-        h,
-        n_series,
-        loss=MAE(),
-        valid_loss=None,
-        config=None,
-        search_alg=BasicVariantGenerator(random_state=1),
-        num_samples=10,
-        time_budget=None,
-        refit_with_val=False,
-        cpus=None,
-        gpus=None,
-        verbose=False,
-        alias=None,
-        backend="ray",
-        callbacks=None,
-        ray_options=None,
-        optuna_options=None,
-    ):
-
-        # Define search space, input/output sizes
-        if config is None:
-            config = self.get_default_config(h=h, backend=backend, n_series=n_series)
-
-        # Always use n_series from parameters, raise exception with Optuna because we can't enforce it
-        if backend == "ray":
-            config["n_series"] = n_series
-        elif backend == "optuna":
-            mock_trial = MockTrial()
-            if (
-                "n_series" in config(mock_trial)
-                and config(mock_trial)["n_series"] != n_series
-            ) or ("n_series" not in config(mock_trial)):
-                raise Exception(f"config needs 'n_series': {n_series}")
-
-        super(AutoTimeXer, self).__init__(
-            cls_model=TimeXer,
-            h=h,
-            loss=loss,
-            valid_loss=valid_loss,
-            config=config,
-            search_alg=search_alg,
-            num_samples=num_samples,
-            time_budget=time_budget,
-            refit_with_val=refit_with_val,
-            cpus=cpus,
-            gpus=gpus,
-            verbose=verbose,
-            alias=alias,
-            backend=backend,
-            callbacks=callbacks,
-            ray_options=ray_options,
-            optuna_options=optuna_options,
-        )
-
-    @classmethod
-    def get_default_config(cls, h, backend, n_series):
-        config = cls.default_config.copy()
-        config["input_size"] = tune.choice(
-            [h * x for x in config["input_size_multiplier"]]
-        )
-
-        # Rolling windows with step_size=1 or step_size=h
-        # See `BaseWindows` and `BaseRNN`'s create_windows
-        config["step_size"] = tune.choice([1, h])
-        del config["input_size_multiplier"]
-        if backend == "optuna":
-            # Always use n_series from parameters
-            config["n_series"] = n_series
-            config = cls._ray_config_to_optuna(config)
-
-        return config
+    },
+    kind="multivariate",
+)
 
 
-class AutoTimesNet(BaseAuto):
-
-    default_config = {
+AutoTimesNet = _make_auto(
+    TimesNet,
+    {
         "input_size_multiplier": [1, 2, 3, 4, 5],
         "h": None,
         "hidden_size": tune.choice([32, 64, 128]),
@@ -1983,69 +715,13 @@ class AutoTimesNet(BaseAuto):
         "windows_batch_size": tune.choice([32, 64, 128, 256]),
         "loss": None,
         "random_seed": tune.randint(1, 20),
-    }
-
-    def __init__(
-        self,
-        h,
-        loss=MAE(),
-        valid_loss=None,
-        config=None,
-        search_alg=BasicVariantGenerator(random_state=1),
-        num_samples=10,
-        time_budget=None,
-        refit_with_val=False,
-        cpus=None,
-        gpus=None,
-        verbose=False,
-        alias=None,
-        backend="ray",
-        callbacks=None,
-        ray_options=None,
-        optuna_options=None,
-    ):
-
-        # Define search space, input/output sizes
-        if config is None:
-            config = self.get_default_config(h=h, backend=backend)
-
-        super(AutoTimesNet, self).__init__(
-            cls_model=TimesNet,
-            h=h,
-            loss=loss,
-            valid_loss=valid_loss,
-            config=config,
-            search_alg=search_alg,
-            num_samples=num_samples,
-            time_budget=time_budget,
-            refit_with_val=refit_with_val,
-            cpus=cpus,
-            gpus=gpus,
-            verbose=verbose,
-            alias=alias,
-            backend=backend,
-            callbacks=callbacks,
-            ray_options=ray_options,
-            optuna_options=optuna_options,
-        )
-
-    @classmethod
-    def get_default_config(cls, h, backend, n_series=None):
-        config = cls.default_config.copy()
-        config["input_size"] = tune.choice(
-            [h * x for x in config["input_size_multiplier"]]
-        )
-        config["step_size"] = tune.choice([1, h])
-        del config["input_size_multiplier"]
-        if backend == "optuna":
-            config = cls._ray_config_to_optuna(config)
-
-        return config
+    },
+)
 
 
-class AutoStemGNN(BaseAuto):
-
-    default_config = {
+AutoStemGNN = _make_auto(
+    StemGNN,
+    {
         "input_size_multiplier": [1, 2, 3, 4],
         "h": None,
         "n_series": None,
@@ -2057,81 +733,9 @@ class AutoStemGNN(BaseAuto):
         "batch_size": tune.choice([32, 64, 128, 256]),
         "loss": None,
         "random_seed": tune.randint(1, 20),
-    }
-
-    def __init__(
-        self,
-        h,
-        n_series,
-        loss=MAE(),
-        valid_loss=None,
-        config=None,
-        search_alg=BasicVariantGenerator(random_state=1),
-        num_samples=10,
-        time_budget=None,
-        refit_with_val=False,
-        cpus=None,
-        gpus=None,
-        verbose=False,
-        alias=None,
-        backend="ray",
-        callbacks=None,
-        ray_options=None,
-        optuna_options=None,
-    ):
-
-        # Define search space, input/output sizes
-        if config is None:
-            config = self.get_default_config(h=h, backend=backend, n_series=n_series)
-
-        # Always use n_series from parameters, raise exception with Optuna because we can't enforce it
-        if backend == "ray":
-            config["n_series"] = n_series
-        elif backend == "optuna":
-            mock_trial = MockTrial()
-            if (
-                "n_series" in config(mock_trial)
-                and config(mock_trial)["n_series"] != n_series
-            ) or ("n_series" not in config(mock_trial)):
-                raise Exception(f"config needs 'n_series': {n_series}")
-
-        super(AutoStemGNN, self).__init__(
-            cls_model=StemGNN,
-            h=h,
-            loss=loss,
-            valid_loss=valid_loss,
-            config=config,
-            search_alg=search_alg,
-            num_samples=num_samples,
-            time_budget=time_budget,
-            refit_with_val=refit_with_val,
-            cpus=cpus,
-            gpus=gpus,
-            verbose=verbose,
-            alias=alias,
-            backend=backend,
-            callbacks=callbacks,
-            ray_options=ray_options,
-            optuna_options=optuna_options,
-        )
-
-    @classmethod
-    def get_default_config(cls, h, backend, n_series):
-        config = cls.default_config.copy()
-        config["input_size"] = tune.choice(
-            [h * x for x in config["input_size_multiplier"]]
-        )
-
-        # Rolling windows with step_size=1 or step_size=h
-        # See `BaseWindows` and `BaseRNN`'s create_windows
-        config["step_size"] = tune.choice([1, h])
-        del config["input_size_multiplier"]
-        if backend == "optuna":
-            # Always use n_series from parameters
-            config["n_series"] = n_series
-            config = cls._ray_config_to_optuna(config)
-
-        return config
+    },
+    kind="multivariate",
+)
 
 
 class AutoHINT(BaseAuto):
@@ -2251,9 +855,9 @@ class AutoHINT(BaseAuto):
         raise Exception("AutoHINT has no default configuration.")
 
 
-class AutoTSMixer(BaseAuto):
-
-    default_config = {
+AutoTSMixer = _make_auto(
+    TSMixer,
+    {
         "input_size_multiplier": [1, 2, 3, 4],
         "h": None,
         "n_series": None,
@@ -2266,86 +870,14 @@ class AutoTSMixer(BaseAuto):
         "dropout": tune.uniform(0.0, 0.99),
         "loss": None,
         "random_seed": tune.randint(1, 20),
-    }
-
-    def __init__(
-        self,
-        h,
-        n_series,
-        loss=MAE(),
-        valid_loss=None,
-        config=None,
-        search_alg=BasicVariantGenerator(random_state=1),
-        num_samples=10,
-        time_budget=None,
-        refit_with_val=False,
-        cpus=None,
-        gpus=None,
-        verbose=False,
-        alias=None,
-        backend="ray",
-        callbacks=None,
-        ray_options=None,
-        optuna_options=None,
-    ):
-
-        # Define search space, input/output sizes
-        if config is None:
-            config = self.get_default_config(h=h, backend=backend, n_series=n_series)
-
-        # Always use n_series from parameters, raise exception with Optuna because we can't enforce it
-        if backend == "ray":
-            config["n_series"] = n_series
-        elif backend == "optuna":
-            mock_trial = MockTrial()
-            if (
-                "n_series" in config(mock_trial)
-                and config(mock_trial)["n_series"] != n_series
-            ) or ("n_series" not in config(mock_trial)):
-                raise Exception(f"config needs 'n_series': {n_series}")
-
-        super(AutoTSMixer, self).__init__(
-            cls_model=TSMixer,
-            h=h,
-            loss=loss,
-            valid_loss=valid_loss,
-            config=config,
-            search_alg=search_alg,
-            num_samples=num_samples,
-            time_budget=time_budget,
-            refit_with_val=refit_with_val,
-            cpus=cpus,
-            gpus=gpus,
-            verbose=verbose,
-            alias=alias,
-            backend=backend,
-            callbacks=callbacks,
-            ray_options=ray_options,
-            optuna_options=optuna_options,
-        )
-
-    @classmethod
-    def get_default_config(cls, h, backend, n_series):
-        config = cls.default_config.copy()
-        config["input_size"] = tune.choice(
-            [h * x for x in config["input_size_multiplier"]]
-        )
-
-        # Rolling windows with step_size=1 or step_size=h
-        # See `BaseWindows` and `BaseRNN`'s create_windows
-        config["step_size"] = tune.choice([1, h])
-        del config["input_size_multiplier"]
-        if backend == "optuna":
-            # Always use n_series from parameters
-            config["n_series"] = n_series
-            config = cls._ray_config_to_optuna(config)
-
-        return config
+    },
+    kind="multivariate",
+)
 
 
-class AutoTSMixerx(BaseAuto):
-
-    default_config = {
+AutoTSMixerx = _make_auto(
+    TSMixerx,
+    {
         "input_size_multiplier": [1, 2, 3, 4],
         "h": None,
         "n_series": None,
@@ -2358,86 +890,14 @@ class AutoTSMixerx(BaseAuto):
         "dropout": tune.uniform(0.0, 0.99),
         "loss": None,
         "random_seed": tune.randint(1, 20),
-    }
-
-    def __init__(
-        self,
-        h,
-        n_series,
-        loss=MAE(),
-        valid_loss=None,
-        config=None,
-        search_alg=BasicVariantGenerator(random_state=1),
-        num_samples=10,
-        time_budget=None,
-        refit_with_val=False,
-        cpus=None,
-        gpus=None,
-        verbose=False,
-        alias=None,
-        backend="ray",
-        callbacks=None,
-        ray_options=None,
-        optuna_options=None,
-    ):
-
-        # Define search space, input/output sizes
-        if config is None:
-            config = self.get_default_config(h=h, backend=backend, n_series=n_series)
-
-        # Always use n_series from parameters, raise exception with Optuna because we can't enforce it
-        if backend == "ray":
-            config["n_series"] = n_series
-        elif backend == "optuna":
-            mock_trial = MockTrial()
-            if (
-                "n_series" in config(mock_trial)
-                and config(mock_trial)["n_series"] != n_series
-            ) or ("n_series" not in config(mock_trial)):
-                raise Exception(f"config needs 'n_series': {n_series}")
-
-        super(AutoTSMixerx, self).__init__(
-            cls_model=TSMixerx,
-            h=h,
-            loss=loss,
-            valid_loss=valid_loss,
-            config=config,
-            search_alg=search_alg,
-            num_samples=num_samples,
-            time_budget=time_budget,
-            refit_with_val=refit_with_val,
-            cpus=cpus,
-            gpus=gpus,
-            verbose=verbose,
-            alias=alias,
-            backend=backend,
-            callbacks=callbacks,
-            ray_options=ray_options,
-            optuna_options=optuna_options,
-        )
-
-    @classmethod
-    def get_default_config(cls, h, backend, n_series):
-        config = cls.default_config.copy()
-        config["input_size"] = tune.choice(
-            [h * x for x in config["input_size_multiplier"]]
-        )
-
-        # Rolling windows with step_size=1 or step_size=h
-        # See `BaseWindows` and `BaseRNN`'s create_windows
-        config["step_size"] = tune.choice([1, h])
-        del config["input_size_multiplier"]
-        if backend == "optuna":
-            # Always use n_series from parameters
-            config["n_series"] = n_series
-            config = cls._ray_config_to_optuna(config)
-
-        return config
+    },
+    kind="multivariate",
+)
 
 
-class AutoMLPMultivariate(BaseAuto):
-
-    default_config = {
+AutoMLPMultivariate = _make_auto(
+    MLPMultivariate,
+    {
         "input_size_multiplier": [1, 2, 3, 4, 5],
         "h": None,
         "n_series": None,
@@ -2449,86 +909,14 @@ class AutoMLPMultivariate(BaseAuto):
         "batch_size": tune.choice([32, 64, 128, 256]),
         "loss": None,
         "random_seed": tune.randint(1, 20),
-    }
-
-    def __init__(
-        self,
-        h,
-        n_series,
-        loss=MAE(),
-        valid_loss=None,
-        config=None,
-        search_alg=BasicVariantGenerator(random_state=1),
-        num_samples=10,
-        time_budget=None,
-        refit_with_val=False,
-        cpus=None,
-        gpus=None,
-        verbose=False,
-        alias=None,
-        backend="ray",
-        callbacks=None,
-        ray_options=None,
-        optuna_options=None,
-    ):
-
-        # Define search space, input/output sizes
-        if config is None:
-            config = self.get_default_config(h=h, backend=backend, n_series=n_series)
-
-        # Always use n_series from parameters, raise exception with Optuna because we can't enforce it
-        if backend == "ray":
-            config["n_series"] = n_series
-        elif backend == "optuna":
-            mock_trial = MockTrial()
-            if (
-                "n_series" in config(mock_trial)
-                and config(mock_trial)["n_series"] != n_series
-            ) or ("n_series" not in config(mock_trial)):
-                raise Exception(f"config needs 'n_series': {n_series}")
-
-        super(AutoMLPMultivariate, self).__init__(
-            cls_model=MLPMultivariate,
-            h=h,
-            loss=loss,
-            valid_loss=valid_loss,
-            config=config,
-            search_alg=search_alg,
-            num_samples=num_samples,
-            time_budget=time_budget,
-            refit_with_val=refit_with_val,
-            cpus=cpus,
-            gpus=gpus,
-            verbose=verbose,
-            alias=alias,
-            backend=backend,
-            callbacks=callbacks,
-            ray_options=ray_options,
-            optuna_options=optuna_options,
-        )
-
-    @classmethod
-    def get_default_config(cls, h, backend, n_series):
-        config = cls.default_config.copy()
-        config["input_size"] = tune.choice(
-            [h * x for x in config["input_size_multiplier"]]
-        )
-
-        # Rolling windows with step_size=1 or step_size=h
-        # See `BaseWindows` and `BaseRNN`'s create_windows
-        config["step_size"] = tune.choice([1, h])
-        del config["input_size_multiplier"]
-        if backend == "optuna":
-            # Always use n_series from parameters
-            config["n_series"] = n_series
-            config = cls._ray_config_to_optuna(config)
-
-        return config
+    },
+    kind="multivariate",
+)
 
 
-class AutoSOFTS(BaseAuto):
-
-    default_config = {
+AutoSOFTS = _make_auto(
+    SOFTS,
+    {
         "input_size_multiplier": [1, 2, 3, 4, 5],
         "h": None,
         "n_series": None,
@@ -2540,86 +928,14 @@ class AutoSOFTS(BaseAuto):
         "batch_size": tune.choice([32, 64, 128, 256]),
         "loss": None,
         "random_seed": tune.randint(1, 20),
-    }
-
-    def __init__(
-        self,
-        h,
-        n_series,
-        loss=MAE(),
-        valid_loss=None,
-        config=None,
-        search_alg=BasicVariantGenerator(random_state=1),
-        num_samples=10,
-        time_budget=None,
-        refit_with_val=False,
-        cpus=None,
-        gpus=None,
-        verbose=False,
-        alias=None,
-        backend="ray",
-        callbacks=None,
-        ray_options=None,
-        optuna_options=None,
-    ):
-
-        # Define search space, input/output sizes
-        if config is None:
-            config = self.get_default_config(h=h, backend=backend, n_series=n_series)
-
-        # Always use n_series from parameters, raise exception with Optuna because we can't enforce it
-        if backend == "ray":
-            config["n_series"] = n_series
-        elif backend == "optuna":
-            mock_trial = MockTrial()
-            if (
-                "n_series" in config(mock_trial)
-                and config(mock_trial)["n_series"] != n_series
-            ) or ("n_series" not in config(mock_trial)):
-                raise Exception(f"config needs 'n_series': {n_series}")
-
-        super(AutoSOFTS, self).__init__(
-            cls_model=SOFTS,
-            h=h,
-            loss=loss,
-            valid_loss=valid_loss,
-            config=config,
-            search_alg=search_alg,
-            num_samples=num_samples,
-            time_budget=time_budget,
-            refit_with_val=refit_with_val,
-            cpus=cpus,
-            gpus=gpus,
-            verbose=verbose,
-            alias=alias,
-            backend=backend,
-            callbacks=callbacks,
-            ray_options=ray_options,
-            optuna_options=optuna_options,
-        )
-
-    @classmethod
-    def get_default_config(cls, h, backend, n_series):
-        config = cls.default_config.copy()
-        config["input_size"] = tune.choice(
-            [h * x for x in config["input_size_multiplier"]]
-        )
-
-        # Rolling windows with step_size=1 or step_size=h
-        # See `BaseWindows` and `BaseRNN`'s create_windows
-        config["step_size"] = tune.choice([1, h])
-        del config["input_size_multiplier"]
-        if backend == "optuna":
-            # Always use n_series from parameters
-            config["n_series"] = n_series
-            config = cls._ray_config_to_optuna(config)
-
-        return config
+    },
+    kind="multivariate",
+)
 
 
-class AutoSOFTSSharp(BaseAuto):
-
-    default_config = {
+AutoSOFTSSharp = _make_auto(
+    SOFTSSharp,
+    {
         "input_size_multiplier": [1, 2, 3, 4, 5],
         "h": None,
         "n_series": None,
@@ -2632,80 +948,14 @@ class AutoSOFTSSharp(BaseAuto):
         "batch_size": tune.choice([32, 64, 128, 256]),
         "loss": None,
         "random_seed": tune.randint(1, 20),
-    }
-
-    def __init__(
-        self,
-        h,
-        n_series,
-        loss=MAE(),
-        valid_loss=None,
-        config=None,
-        search_alg=BasicVariantGenerator(random_state=1),
-        num_samples=10,
-        time_budget=None,
-        refit_with_val=False,
-        cpus=None,
-        gpus=None,
-        verbose=False,
-        alias=None,
-        backend="ray",
-        callbacks=None,
-        ray_options=None,
-        optuna_options=None,
-    ):
-
-        if config is None:
-            config = self.get_default_config(h=h, backend=backend, n_series=n_series)
-
-        if backend == "ray":
-            config["n_series"] = n_series
-        elif backend == "optuna":
-            mock_trial = MockTrial()
-            if (
-                "n_series" in config(mock_trial)
-                and config(mock_trial)["n_series"] != n_series
-            ) or ("n_series" not in config(mock_trial)):
-                raise Exception(f"config needs 'n_series': {n_series}")
-
-        super(AutoSOFTSSharp, self).__init__(
-            cls_model=SOFTSSharp,
-            h=h,
-            loss=loss,
-            valid_loss=valid_loss,
-            config=config,
-            search_alg=search_alg,
-            num_samples=num_samples,
-            time_budget=time_budget,
-            refit_with_val=refit_with_val,
-            cpus=cpus,
-            gpus=gpus,
-            verbose=verbose,
-            alias=alias,
-            backend=backend,
-            callbacks=callbacks,
-            ray_options=ray_options,
-            optuna_options=optuna_options,
-        )
-
-    @classmethod
-    def get_default_config(cls, h, backend, n_series):
-        config = cls.default_config.copy()
-        config["input_size"] = tune.choice(
-            [h * x for x in config["input_size_multiplier"]]
-        )
-        config["step_size"] = tune.choice([1, h])
-        del config["input_size_multiplier"]
-        if backend == "optuna":
-            config["n_series"] = n_series
-            config = cls._ray_config_to_optuna(config)
-
-        return config
+    },
+    kind="multivariate",
+)
 
 
-class AutoTimeMixer(BaseAuto):
-
-    default_config = {
+AutoTimeMixer = _make_auto(
+    TimeMixer,
+    {
         "input_size_multiplier": [1, 2, 3, 4, 5],
         "h": None,
         "n_series": None,
@@ -2718,86 +968,14 @@ class AutoTimeMixer(BaseAuto):
         "batch_size": tune.choice([32, 64, 128, 256]),
         "loss": None,
         "random_seed": tune.randint(1, 20),
-    }
-
-    def __init__(
-        self,
-        h,
-        n_series,
-        loss=MAE(),
-        valid_loss=None,
-        config=None,
-        search_alg=BasicVariantGenerator(random_state=1),
-        num_samples=10,
-        time_budget=None,
-        refit_with_val=False,
-        cpus=None,
-        gpus=None,
-        verbose=False,
-        alias=None,
-        backend="ray",
-        callbacks=None,
-        ray_options=None,
-        optuna_options=None,
-    ):
-
-        # Define search space, input/output sizes
-        if config is None:
-            config = self.get_default_config(h=h, backend=backend, n_series=n_series)
-
-        # Always use n_series from parameters, raise exception with Optuna because we can't enforce it
-        if backend == "ray":
-            config["n_series"] = n_series
-        elif backend == "optuna":
-            mock_trial = MockTrial()
-            if (
-                "n_series" in config(mock_trial)
-                and config(mock_trial)["n_series"] != n_series
-            ) or ("n_series" not in config(mock_trial)):
-                raise Exception(f"config needs 'n_series': {n_series}")
-
-        super(AutoTimeMixer, self).__init__(
-            cls_model=TimeMixer,
-            h=h,
-            loss=loss,
-            valid_loss=valid_loss,
-            config=config,
-            search_alg=search_alg,
-            num_samples=num_samples,
-            time_budget=time_budget,
-            refit_with_val=refit_with_val,
-            cpus=cpus,
-            gpus=gpus,
-            verbose=verbose,
-            alias=alias,
-            backend=backend,
-            callbacks=callbacks,
-            ray_options=ray_options,
-            optuna_options=optuna_options,
-        )
-
-    @classmethod
-    def get_default_config(cls, h, backend, n_series):
-        config = cls.default_config.copy()
-        config["input_size"] = tune.choice(
-            [h * x for x in config["input_size_multiplier"]]
-        )
-
-        # Rolling windows with step_size=1 or step_size=h
-        # See `BaseWindows` and `BaseRNN`'s create_windows
-        config["step_size"] = tune.choice([1, h])
-        del config["input_size_multiplier"]
-        if backend == "optuna":
-            # Always use n_series from parameters
-            config["n_series"] = n_series
-            config = cls._ray_config_to_optuna(config)
-
-        return config
+    },
+    kind="multivariate",
+)
 
 
-class AutoRMoK(BaseAuto):
-
-    default_config = {
+AutoRMoK = _make_auto(
+    RMoK,
+    {
         "input_size_multiplier": [1, 2, 3, 4, 5],
         "h": None,
         "n_series": None,
@@ -2812,86 +990,14 @@ class AutoRMoK(BaseAuto):
         "batch_size": tune.choice([32, 64, 128, 256]),
         "loss": None,
         "random_seed": tune.randint(1, 20),
-    }
-
-    def __init__(
-        self,
-        h,
-        n_series,
-        loss=MAE(),
-        valid_loss=None,
-        config=None,
-        search_alg=BasicVariantGenerator(random_state=1),
-        num_samples=10,
-        time_budget=None,
-        refit_with_val=False,
-        cpus=None,
-        gpus=None,
-        verbose=False,
-        alias=None,
-        backend="ray",
-        callbacks=None,
-        ray_options=None,
-        optuna_options=None,
-    ):
-
-        # Define search space, input/output sizes
-        if config is None:
-            config = self.get_default_config(h=h, backend=backend, n_series=n_series)
-
-        # Always use n_series from parameters, raise exception with Optuna because we can't enforce it
-        if backend == "ray":
-            config["n_series"] = n_series
-        elif backend == "optuna":
-            mock_trial = MockTrial()
-            if (
-                "n_series" in config(mock_trial)
-                and config(mock_trial)["n_series"] != n_series
-            ) or ("n_series" not in config(mock_trial)):
-                raise Exception(f"config needs 'n_series': {n_series}")
-
-        super(AutoRMoK, self).__init__(
-            cls_model=RMoK,
-            h=h,
-            loss=loss,
-            valid_loss=valid_loss,
-            config=config,
-            search_alg=search_alg,
-            num_samples=num_samples,
-            time_budget=time_budget,
-            refit_with_val=refit_with_val,
-            cpus=cpus,
-            gpus=gpus,
-            verbose=verbose,
-            alias=alias,
-            backend=backend,
-            callbacks=callbacks,
-            ray_options=ray_options,
-            optuna_options=optuna_options,
-        )
-
-    @classmethod
-    def get_default_config(cls, h, backend, n_series):
-        config = cls.default_config.copy()
-        config["input_size"] = tune.choice(
-            [h * x for x in config["input_size_multiplier"]]
-        )
-
-        # Rolling windows with step_size=1 or step_size=h
-        # See `BaseWindows` and `BaseRNN`'s create_windows
-        config["step_size"] = tune.choice([1, h])
-        del config["input_size_multiplier"]
-        if backend == "optuna":
-            # Always use n_series from parameters
-            config["n_series"] = n_series
-            config = cls._ray_config_to_optuna(config)
-
-        return config
+    },
+    kind="multivariate",
+)
 
 
-class AutoXLinear(BaseAuto):
-
-    default_config = {
+AutoXLinear = _make_auto(
+    XLinear,
+    {
         "input_size_multiplier": [1, 2, 3, 4, 5],
         "h": None,
         "n_series": None,
@@ -2903,78 +1009,6 @@ class AutoXLinear(BaseAuto):
         "batch_size": tune.choice([32, 64, 128, 256]),
         "loss": None,
         "random_seed": tune.randint(1, 20),
-    }
-
-    def __init__(
-        self,
-        h,
-        n_series,
-        loss=MAE(),
-        valid_loss=None,
-        config=None,
-        search_alg=BasicVariantGenerator(random_state=1),
-        num_samples=10,
-        time_budget=None,
-        refit_with_val=False,
-        cpus=None,
-        gpus=None,
-        verbose=False,
-        alias=None,
-        backend="ray",
-        callbacks=None,
-        ray_options=None,
-        optuna_options=None,
-    ):
-
-        # Define search space, input/output sizes
-        if config is None:
-            config = self.get_default_config(h=h, backend=backend, n_series=n_series)
-
-        # Always use n_series from parameters, raise exception with Optuna because we can't enforce it
-        if backend == "ray":
-            config["n_series"] = n_series
-        elif backend == "optuna":
-            mock_trial = MockTrial()
-            if (
-                "n_series" in config(mock_trial)
-                and config(mock_trial)["n_series"] != n_series
-            ) or ("n_series" not in config(mock_trial)):
-                raise Exception(f"config needs 'n_series': {n_series}")
-
-        super(AutoXLinear, self).__init__(
-            cls_model=XLinear,
-            h=h,
-            loss=loss,
-            valid_loss=valid_loss,
-            config=config,
-            search_alg=search_alg,
-            num_samples=num_samples,
-            time_budget=time_budget,
-            refit_with_val=refit_with_val,
-            cpus=cpus,
-            gpus=gpus,
-            verbose=verbose,
-            alias=alias,
-            backend=backend,
-            callbacks=callbacks,
-            ray_options=ray_options,
-            optuna_options=optuna_options,
-        )
-
-    @classmethod
-    def get_default_config(cls, h, backend, n_series):
-        config = cls.default_config.copy()
-        config["input_size"] = tune.choice(
-            [h * x for x in config["input_size_multiplier"]]
-        )
-
-        # Rolling windows with step_size=1 or step_size=h
-        # See `BaseWindows` and `BaseRNN`'s create_windows
-        config["step_size"] = tune.choice([1, h])
-        del config["input_size_multiplier"]
-        if backend == "optuna":
-            # Always use n_series from parameters
-            config["n_series"] = n_series
-            config = cls._ray_config_to_optuna(config)
-
-        return config
+    },
+    kind="multivariate",
+)
