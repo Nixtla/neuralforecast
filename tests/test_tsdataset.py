@@ -373,6 +373,74 @@ def _dataset(temporal, indptr, cols=("y",), y_idx=0, static=None, static_cols=No
     )
 
 
+@pytest.mark.parametrize("df_cls", [pd.DataFrame, polars.DataFrame])
+@pytest.mark.parametrize("supplied_mask", [False, True])
+def test_from_df_reuses_only_fresh_mask_buffer(monkeypatch, supplied_mask, df_cls):
+    df = pd.DataFrame(
+        {"unique_id": [0, 0], "ds": [1, 2], "y": np.array([2, 3], dtype=np.float32)}
+    )
+    if supplied_mask:
+        df["available_mask"] = np.array([1, 0], dtype=np.float32)
+    df = _to_df_cls(df, df_cls)
+
+    ensure_mask = TimeSeriesDataset._ensure_available_mask
+    buffers = []
+
+    def capture_mask(data, cols):
+        values, cols = ensure_mask(data, cols)
+        buffers.append(values)
+        return values, cols
+
+    monkeypatch.setattr(
+        TimeSeriesDataset, "_ensure_available_mask", staticmethod(capture_mask)
+    )
+    dataset, *_ = TimeSeriesDataset.from_df(df)
+    assert np.shares_memory(dataset.temporal.numpy(), buffers[0]) == (not supplied_mask)
+    dataset.temporal[0, 0] = -1
+    assert df["y"][0] == 2
+    assert dataset.temporal[1, 1] == (0 if supplied_mask else 1)
+
+
+@pytest.mark.parametrize("as_tensor", [False, True])
+def test_dataset_owns_caller_inputs(as_tensor):
+    values = np.array([[1], [2]], dtype=np.float32)
+    if as_tensor:
+        values = torch.from_numpy(values)
+    dataset = _dataset(values, [0, 1, 2], static=values)
+    values[0, 0] = 9
+    dataset.temporal[1, 0] = 8
+    assert dataset.temporal[0, 0] == 1
+    assert values[1, 0] == 2
+    torch.testing.assert_close(dataset.static, torch.tensor([[1.0], [2.0]]))
+
+
+def test_append_and_trim_own_their_results(monkeypatch):
+    past = _dataset(torch.tensor([[1.0], [2.0], [3.0]]), [0, 1, 3])
+    future = _dataset(torch.tensor([[4.0], [5.0]]), [0, 1, 2])
+    original_init = TimeSeriesDataset.__init__
+    buffers = []
+
+    def capture_temporal(self, temporal, *args, **kwargs):
+        buffers.append(temporal)
+        original_init(self, temporal, *args, **kwargs)
+
+    monkeypatch.setattr(TimeSeriesDataset, "__init__", capture_temporal)
+    joined = past.append(future)
+    assert joined.temporal.data_ptr() == buffers.pop().data_ptr()
+    trimmed = TimeSeriesDataset.trim_dataset(joined, right_trim=1)
+    assert trimmed.temporal.data_ptr() == buffers.pop().data_ptr()
+
+    torch.testing.assert_close(
+        joined.temporal[:, 0], torch.tensor([1.0, 4.0, 2.0, 3.0, 5.0])
+    )
+    assert trimmed == past
+    joined.temporal.zero_()
+    assert trimmed == past
+    assert future.temporal[0, 0] == 4
+    trimmed.temporal.zero_()
+    assert past.temporal[0, 0] == 1
+
+
 def test_eq_requires_exact_values():
     """A near-equal value is a different dataset: equality carries no tolerance."""
     base = torch.tensor([[112.0], [113.0]])

@@ -173,7 +173,7 @@ class BaseTimeSeriesDataset(Dataset):
 def _exact_equal(a: torch.Tensor, b: torch.Tensor) -> bool:
     """Bit-exact equality of two stored tensors, with NaN equal to NaN.
 
-    ``_as_torch_copy`` always stores float32 copies, so equal inputs hold
+    Datasets always store float32 tensors, so equal inputs hold
     identical bits; a tolerance would let different datasets compare equal and
     would break transitivity.
     """
@@ -200,8 +200,16 @@ class TimeSeriesDataset(BaseTimeSeriesDataset):
         y_idx: int,
         static=None,
         static_cols=None,
+        *,
+        _owns_temporal: bool = False,
     ):
-        self.temporal = self._as_torch_copy(temporal)
+        # Internal builders can transfer a fresh buffer. Caller inputs must stay independent.
+        if _owns_temporal:
+            if isinstance(temporal, np.ndarray):
+                temporal = torch.from_numpy(temporal)
+            self.temporal = temporal.float()
+        else:
+            self.temporal = self._as_torch_copy(temporal)
         self.indptr = indptr
         self.n_groups = self.indptr.size - 1
         sizes = np.diff(indptr)
@@ -331,6 +339,7 @@ class TimeSeriesDataset(BaseTimeSeriesDataset):
             static=self.static,
             y_idx=self.y_idx,
             static_cols=self.static_cols,
+            _owns_temporal=True,
         )
 
     @staticmethod
@@ -389,6 +398,7 @@ class TimeSeriesDataset(BaseTimeSeriesDataset):
             y_idx=dataset.y_idx,
             static=dataset.static,
             static_cols=dataset.static_cols,
+            _owns_temporal=True,
         )
 
     @staticmethod
@@ -436,7 +446,6 @@ class TimeSeriesDataset(BaseTimeSeriesDataset):
             [target_col]
             + [c for c in df.columns if c not in (id_col, time_col, target_col)]
         )
-        temporal = data.astype(np.float32, copy=False)
         indices = ids
         if isinstance(df, pd.DataFrame):
             dates = pd.Index(times, name=time_col)
@@ -455,6 +464,7 @@ class TimeSeriesDataset(BaseTimeSeriesDataset):
             static_cols=static_cols,
             indptr=indptr,
             y_idx=0,
+            _owns_temporal=temporal is not data,
         )
         ds = df[time_col].to_numpy()
         if sort_idxs is not None:
