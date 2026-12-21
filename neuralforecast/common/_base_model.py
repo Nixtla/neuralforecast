@@ -780,8 +780,12 @@ class BaseModel(pl.LightningModule, metaclass=_RNGIsolatedMeta):
         self.learning_rate = learning_rate
         self.max_steps = max_steps
         self.num_lr_decays = num_lr_decays
+        # StepLR requires an int step_size since torch 2.16; max_steps can be a float
+        # (e.g. sampled with tune.quniform)
         self.lr_decay_steps = (
-            max(max_steps // self.num_lr_decays, 1) if self.num_lr_decays > 0 else 10e7
+            max(int(max_steps // self.num_lr_decays), 1)
+            if self.num_lr_decays > 0
+            else 100_000_000
         )
         self.early_stop_patience_steps = early_stop_patience_steps
         self.val_monitor = val_monitor
