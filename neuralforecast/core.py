@@ -92,7 +92,11 @@ from neuralforecast.utils import (
 )
 
 from .common._base_auto import BaseAuto, MockTrial
-from .common._base_model import DistributedConfig, MULTIQUANTILE_LOSSES
+from .common._base_model import (
+    DistributedConfig,
+    MULTIQUANTILE_LOSSES,
+    _is_gpu_accelerator,
+)
 from .compat import SparkDataFrame
 from .losses.pytorch import HuberIQLoss, IQLoss, sCRPS
 
@@ -2199,13 +2203,12 @@ class NeuralForecast:
 
                 # Check for InputXGradient + GPU incompatibility (cudnn error)
                 if explainer == "InputXGradient":
-                    using_gpu = False
                     if hasattr(model, 'trainer_kwargs'):
-                        accelerator = model.trainer_kwargs.get('accelerator', 'auto')
-                        using_gpu = (accelerator == 'gpu' or
-                                    (accelerator == 'auto' and torch.cuda.is_available()))
-                    elif torch.cuda.is_available():
-                        using_gpu = True
+                        using_gpu = _is_gpu_accelerator(
+                            model.trainer_kwargs.get('accelerator', 'auto')
+                        )
+                    else:
+                        using_gpu = torch.cuda.is_available()
 
                     if using_gpu:
                         skipped_models.append(model_name)
