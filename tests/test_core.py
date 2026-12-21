@@ -2883,6 +2883,26 @@ def test_explain_recurrent_model_error_names_the_explainer():
     assert "ExplainerEnum" not in str(exc_info.value)
 
 
+@pytest.mark.parametrize("accelerator", ["cuda", "CUDAAccelerator"])
+def test_explain_recurrent_inputxgradient_skips_gpu_accelerators(accelerator):
+    if accelerator == "CUDAAccelerator":
+        from pytorch_lightning.accelerators.cuda import CUDAAccelerator
+
+        accelerator = CUDAAccelerator()
+
+    nf = NeuralForecast(
+        models=[RNN(h=2, input_size=4, recurrent=True, accelerator=accelerator)],
+        freq="D",
+    )
+
+    with warnings.catch_warnings(record=True) as issued_warnings:
+        warnings.simplefilter("always", UserWarning)
+        with pytest.raises(ValueError, match="No models support explanations"):
+            nf.explain(explainer="InputXGradient", verbose=True)
+
+    assert any("cudnn" in str(w.message) for w in issued_warnings)
+
+
 @pytest.mark.parametrize("explainer", [ExplainerEnum.IntegratedGradients, ExplainerEnum.InputXGradient])
 @pytest.mark.parametrize("use_polars", [True, False])
 @pytest.mark.parametrize("horizons", [list(range(12)), [0, 5]])
