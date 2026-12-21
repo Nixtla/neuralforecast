@@ -1,4 +1,3 @@
-import functools
 import gc
 import os
 import platform
@@ -47,6 +46,7 @@ from neuralforecast.auto import (
     VanillaTransformer,
 )
 import neuralforecast.common._base_model as _base_model
+from neuralforecast.common._attribution import IntegratedGradients
 from neuralforecast.common.enums import ExplainerEnum
 from neuralforecast.core import (
     LSTM,
@@ -2765,8 +2765,18 @@ def test_level_column_names_match_across_paths(setup_airplane_data, level):
     assert from_predict == from_loss == from_conformal
 
 
-def test_explainability_forwards_explainer_kwargs(monkeypatch):
-    captum_attr = pytest.importorskip("captum.attr")
+@pytest.mark.parametrize(
+    "explainer,kwargs",
+    [
+        ("InputXGradient", {}),
+        ("IntegratedGradients", {}),
+        *[
+            ("IntegratedGradients", {"n_steps": 5, "method": method, "internal_batch_size": 4})
+            for method in ("riemann_left", "riemann_right", "riemann_middle", "riemann_trapezoid")
+        ],
+    ],
+)
+def test_explain_native_gradients_without_captum(monkeypatch, explainer, kwargs):
     df = (
         AirPassengersPanel.groupby("unique_id")
         .head(16)[["unique_id", "ds", "y"]]
@@ -2786,29 +2796,73 @@ def test_explainability_forwards_explainer_kwargs(monkeypatch):
     )
     nf.fit(df=df)
 
-    original_attribute = captum_attr.IntegratedGradients.attribute
-    received_kwargs = []
+    with monkeypatch.context() as m, patch.object(
+        IntegratedGradients,
+        "attribute",
+        autospec=True,
+        side_effect=IntegratedGradients.attribute,
+    ) as attribute:
+        m.setitem(sys.modules, "captum", None)
+        m.setitem(sys.modules, "captum.attr", None)
+        _, actual = nf.explain(explainer=explainer, explainer_kwargs=kwargs, verbose=False)
 
-    @functools.wraps(original_attribute)
-    def recording_attribute(self, inputs, **kwargs):
-        received_kwargs.append(kwargs.copy())
-        return original_attribute(self, inputs, **kwargs)
-
+    # Both backends share the forwarding path, so parity alone cannot catch lost kwargs.
+    if explainer == "IntegratedGradients":
+        assert attribute.called
+        assert all(call.kwargs == kwargs for call in attribute.call_args_list)
+    assert actual["NHITS"]["insample"].shape[:4] == (2, 2, 1, 1)
+    # Run the same fitted model with Captum as the reference backend.
+    captum_attr = pytest.importorskip("captum.attr")
     monkeypatch.setattr(
-        captum_attr.IntegratedGradients, "attribute", recording_attribute
+        f"neuralforecast.core.{explainer}", getattr(captum_attr, explainer)
     )
-    explainer_kwargs = {"n_steps": 2, "method": "riemann_middle"}
-
-    _, explanations = nf.explain(
-        horizons=[0],
-        explainer=ExplainerEnum.IntegratedGradients,
-        explainer_kwargs=explainer_kwargs,
-        verbose=False,
+    _, expected = nf.explain(explainer=explainer, explainer_kwargs=kwargs, verbose=False)
+    np.testing.assert_allclose(
+        actual["NHITS"]["insample"], expected["NHITS"]["insample"], rtol=1e-5, atol=1e-6
     )
 
-    assert received_kwargs
-    assert all(kwargs == explainer_kwargs for kwargs in received_kwargs)
-    assert explanations["NHITS"]["insample"].shape[:4] == (2, 1, 1, 1)
+
+@pytest.mark.parametrize(
+    "dtype,value,threshold",
+    [(torch.bfloat16, 11.0, 2.3125), (torch.float16, 9.0, 1.9013671875)],
+)
+def test_explain_integrated_gradients_reduced_precision(dtype, value, threshold):
+    # Both Gauss-Legendre samples lie above the ReLU threshold. Rounding the
+    # first node before multiplication lands exactly on it, halving the result.
+    def forward(x):
+        assert x.dtype == dtype
+        return (x - threshold).relu().sum(dim=1)
+
+    x = torch.tensor([[value]], dtype=dtype)
+    (attribution,) = IntegratedGradients(forward).attribute((x,), n_steps=2)
+    torch.testing.assert_close(attribution, x.float())
+
+
+def test_explain_integrated_gradients_batches_complete_steps():
+    batch_sizes = []
+
+    def forward(x):
+        batch_sizes.append(len(x))
+        return x.sum(dim=1)
+
+    explainer = IntegratedGradients(forward)
+    inputs = (torch.ones(3, 2),)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        explainer.attribute(inputs, n_steps=5, internal_batch_size=7)
+    assert batch_sizes == [6, 6, 3]
+
+    batch_sizes.clear()
+    with pytest.warns(UserWarning, match="Defaulting to internal batch size of 3"):
+        explainer.attribute(inputs, n_steps=5, internal_batch_size=1)
+    assert batch_sizes == [3] * 5
+
+
+def test_explain_shapley_requires_captum(monkeypatch, explain_validation_nf):
+    monkeypatch.setitem(sys.modules, "captum", None)
+    monkeypatch.setitem(sys.modules, "captum.attr", None)
+    with pytest.raises(ImportError, match="Captum"):
+        explain_validation_nf.explain(explainer="ShapleyValueSampling", verbose=False)
 
 
 @pytest.mark.parametrize(
@@ -2855,6 +2909,8 @@ def explain_validation_nf():
 
 @pytest.mark.parametrize("explainer", [e.value for e in ExplainerEnum])
 def test_explain_accepts_supported_explainers(explainer, explain_validation_nf):
+    if explainer == "ShapleyValueSampling":
+        pytest.importorskip("captum")
     with pytest.raises(ValueError, match="No models support explanations"):
         explain_validation_nf.explain(explainer=explainer)
 
