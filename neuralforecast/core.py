@@ -91,6 +91,7 @@ from neuralforecast.utils import (
     uncross_quantiles,
 )
 
+from .common._attribution import InputXGradient, IntegratedGradients
 from .common._base_auto import BaseAuto, MockTrial
 from .common._base_model import DistributedConfig, MULTIQUANTILE_LOSSES
 from .compat import SparkDataFrame
@@ -460,7 +461,7 @@ def _validate_explainer_kwargs(explainer_class, explainer_kwargs):
     if reserved:
         raise ValueError(
             f"The explainer_kwargs keys {reserved} are reserved because "
-            "NeuralForecast builds the inputs itself and relies on Captum's defaults."
+            "NeuralForecast builds the inputs itself and sets the attribution defaults."
         )
     params = inspect.signature(explainer_class.attribute).parameters
     accepted = set(params) - _RESERVED_EXPLAINER_KWARGS - {"self"}
@@ -2103,7 +2104,7 @@ class NeuralForecast:
             horizons (list of int, optional): List of horizons to explain. If None, all horizons are explained. Defaults to None.
             outputs (list of int, optional): List of outputs to explain for models with multiple outputs. Defaults to [0] (first output).
             series (list of int, optional): List of series indices to explain. If None, all series are explained. Defaults to None.
-            explainer (str): Name of the explainer to use. Options are 'IntegratedGradients', 'ShapleyValueSampling', 'InputXGradient'. Defaults to 'IntegratedGradients'.
+            explainer (str): Name of the explainer to use. Options are 'IntegratedGradients', 'ShapleyValueSampling', 'InputXGradient'. Defaults to 'IntegratedGradients'. Only 'ShapleyValueSampling' requires Captum.
                 For categorical features, attributions are aggregated back to one value per feature by summing over the learned embedding dimensions. Note that 'ShapleyValueSampling' perturbs individual embedding dimensions, so its categorical attributions are approximate.
             df (pandas, polars or spark DataFrame, optional): DataFrame with columns [`unique_id`, `ds`, `y`] and exogenous variables.
             If a DataFrame is passed, it is used to generate forecasts.
@@ -2114,7 +2115,7 @@ class NeuralForecast:
             engine (spark session): Distributed engine for inference. Only used if df is a spark dataframe or if fit was called on a spark dataframe.
             level (list of ints or floats, optional): Confidence levels between 0 and 100.
             quantiles (list of floats, optional): Alternative to level, target quantiles to predict.
-            explainer_kwargs (dict, optional): Keyword arguments passed to the Captum
+            explainer_kwargs (dict, optional): Keyword arguments passed to the
                 explainer's `attribute` method, for example `n_steps` or
                 `internal_batch_size` for IntegratedGradients, and
                 `perturbations_per_eval` or `n_samples` for ShapleyValueSampling.
@@ -2149,21 +2150,24 @@ class NeuralForecast:
                 f"Invalid indices. Make sure to select horizon steps within {list(range(h_explain))} or set it to None to explain all horizon steps"
             )
 
-        try:
-            import captum
-        except ImportError:
-            raise ImportError(
-                "Captum is not installed. Please install it with `pip install captum`."
-            )
-        if not hasattr(captum.attr, explainer):
-            raise ValueError(f"Explainer {explainer} is not available in captum.")
         if explainer not in ALL_EXPLAINERS:
             all_explainers = ", ".join(ALL_EXPLAINERS)
             raise ValueError(
                 f"Explainer {explainer} is not supported. Supported explainers are: {all_explainers}."
             )
 
-        explainer_class = captum.attr.__dict__[explainer]
+        if explainer == ExplainerEnum.InputXGradient:
+            explainer_class: type = InputXGradient
+        elif explainer == ExplainerEnum.IntegratedGradients:
+            explainer_class = IntegratedGradients
+        else:
+            try:
+                from captum.attr import ShapleyValueSampling
+            except ImportError as exc:
+                raise ImportError(
+                    "ShapleyValueSampling requires Captum. Please install it with `pip install captum`."
+                ) from exc
+            explainer_class = ShapleyValueSampling
         _validate_explainer_kwargs(explainer_class, explainer_kwargs)
 
         models_to_explain = []

@@ -621,10 +621,11 @@ def test_auto_model_with_categoricals_runs():
     ["IntegratedGradients", "InputXGradient", "ShapleyValueSampling"],
 )
 def test_explain_categoricals_aggregate_to_feature(explainer):
+    if explainer == "ShapleyValueSampling":
+        pytest.importorskip("captum")
     # Attributions over the embedded axis are summed back to one value per
     # original feature, so the feature axis matches `hist_exog_list` /
     # `futr_exog_list` (1 each here) rather than the embedding dim (5).
-    pytest.importorskip("captum")
     df = _panel(cols=("city", "dow"))
     model = _model(
         MLP,
@@ -648,7 +649,6 @@ def test_explain_categoricals_aggregate_to_feature(explainer):
 def test_explain_mixed_continuous_and_categorical():
     # Continuous feature keeps its own attribution; the categorical one collapses,
     # so a hist stream of [temp, city] yields 2 feature attributions (not 1 + 5).
-    pytest.importorskip("captum")
     df = _panel(cols=("city",))
     df["temp"] = np.arange(len(df), dtype=float) % 10
     model = _model(
@@ -668,7 +668,6 @@ def test_explain_mixed_continuous_and_categorical():
 
 
 def test_explain_static_categorical():
-    pytest.importorskip("captum")
     df = _panel(cols=())
     static_df = pd.DataFrame(
         {"unique_id": [f"s{u}" for u in range(4)], "cluster": ["A", "B", "A", "C"]}
