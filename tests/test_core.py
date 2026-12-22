@@ -70,7 +70,7 @@ from neuralforecast.losses.pytorch import (
     MQLoss,
     sCRPS,
 )
-from neuralforecast.models import NLinear
+from neuralforecast.models import SOFTS, NLinear, SOFTSSharp, TimeXer, iTransformer
 from neuralforecast.tsdataset import TimeSeriesDataset
 from neuralforecast.utils import (
     AirPassengersPanel,
@@ -2881,6 +2881,33 @@ def test_explain_recurrent_model_error_names_the_explainer():
 
     assert "IntegratedGradients is not compatible" in str(exc_info.value)
     assert "ExplainerEnum" not in str(exc_info.value)
+
+
+@pytest.mark.parametrize("explainer", [ExplainerEnum.IntegratedGradients, ExplainerEnum.InputXGradient])
+@pytest.mark.parametrize("model_class", [iTransformer, SOFTS, SOFTSSharp, TimeXer])
+def test_explain_models_that_normalize_the_window(model_class, explainer):
+    h, input_size = 2, 16
+    df = generate_series(n_series=2, freq="D", min_length=40, max_length=40, equal_ends=True)
+    model = model_class(
+        h=h,
+        input_size=input_size,
+        n_series=2,
+        hidden_size=16,
+        use_norm=True,
+        max_steps=1,
+        accelerator="cpu",
+        devices=1,
+    )
+    nf = NeuralForecast(models=[model], freq="D")
+    nf.fit(df)
+
+    _, explanations = nf.explain(explainer=explainer)
+
+    insample = explanations[model_class.__name__]["insample"]
+    # [batch_size, h, n_series_out, n_outputs, input_size, n_series_in, (y, mask)]
+    assert insample.shape == (1, h, 2, 1, input_size, 2, 2)
+    assert torch.isfinite(torch.as_tensor(insample)).all()
+    assert insample[..., 0].any()
 
 
 @pytest.mark.parametrize("explainer", [ExplainerEnum.IntegratedGradients, ExplainerEnum.InputXGradient])
