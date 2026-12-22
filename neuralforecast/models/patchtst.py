@@ -757,7 +757,7 @@ class _ScaledDotProductAttention(nn.Module):
                 k_,
                 v_,
                 attn_mask=attn_mask,
-                dropout_p=self.attn_dropout.p,
+                dropout_p=self.attn_dropout.p if self.training else 0.0,
                 is_causal=False,
             )
             # Restore the original shape
