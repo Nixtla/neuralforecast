@@ -1391,15 +1391,18 @@ class BaseModel(pl.LightningModule, metaclass=_RNGIsolatedMeta):
                 cutoff = -self.val_size - self.test_size
                 temporal = temporal[:, :, :cutoff]
 
-            # Batches are only padded to their longest series. Without start
-            # padding, a shorter series could still start windows inside the
-            # zeros up to the dataset's longest series. Only the last
-            # input_size - 1 of those zeros can hold a valid window, so restore
-            # that much and keep the same windows as with full-width padding.
-            if not self.start_padding_enabled and "max_size" in batch:
+            # Batches are only padded to their longest series. Restore up to
+            # input_size - 1 zeros on the left when start padding is off (0 when
+            # padder_train adds them), capped at what full-width padding would
+            # add, and round up so the offset from max_size is a multiple of
+            # step_size and unfold hits the full-width grid.
+            if "max_size" in batch:
+                full_len = max(batch["max_size"] - self.val_size - self.test_size, 0)
+                missing = full_len - temporal.shape[-1]
+                keep_left = 0 if self.start_padding_enabled else self.input_size - 1
                 extra = min(
-                    batch["max_size"] - batch["temporal"].shape[-1],
-                    self.input_size - 1,
+                    missing,
+                    keep_left + (missing - keep_left) % self.step_size,
                 )
                 if extra > 0:
                     temporal = torch.nn.functional.pad(temporal, (extra, 0))
@@ -1505,11 +1508,20 @@ class BaseModel(pl.LightningModule, metaclass=_RNGIsolatedMeta):
 
             elif step == "val":
                 predict_step_size = self.step_size
+                # Pad up to the slice a full-width batch would take so short
+                # validation batches do not drop windows or shift step_size.
+                if "max_size" in batch:
+                    target = min(
+                        batch["max_size"],
+                        self.input_size + self.val_size + self.test_size,
+                    )
+                    if temporal.shape[-1] < target:
+                        temporal = F.pad(temporal, (target - temporal.shape[-1], 0))
                 cutoff = -self.input_size - self.val_size - self.test_size
                 if self.test_size > 0:
-                    temporal = batch["temporal"][:, :, cutoff : -self.test_size]
+                    temporal = temporal[:, :, cutoff : -self.test_size]
                 else:
-                    temporal = batch["temporal"][:, :, cutoff:]
+                    temporal = temporal[:, :, cutoff:]
                 if temporal.shape[-1] < window_size:
                     initial_input = temporal.shape[-1] - self.val_size
                     temporal = F.pad(
