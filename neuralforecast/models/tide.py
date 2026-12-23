@@ -60,7 +60,7 @@ class TiDE(BaseModel):
         decoder_output_dim (int): number of units for the output of the decoder.
         temporal_decoder_dim (int): number of units for the hidden sizeof the temporal decoder.
         dropout (float): dropout rate between (0, 1) .
-        layernorm (bool): if True uses Layer Normalization on the MLP residual block outputs.
+        layernorm (bool): if True uses Layer Normalization on the MLP residual block outputs, except for the temporal decoder, whose output is the forecast.
         num_encoder_layers (int): number of encoder layers.
         num_decoder_layers (int): number of decoder layers.
         temporal_width (int): lower temporal projected dimension.
@@ -155,6 +155,7 @@ class TiDE(BaseModel):
         lr_scheduler=None,
         lr_scheduler_kwargs=None,
         dataloader_kwargs=None,
+        _legacy_temporal_decoder_norm: bool = False,
         **trainer_kwargs
     ):
 
@@ -256,13 +257,23 @@ class TiDE(BaseModel):
             hidden_size=temporal_decoder_dim,
             output_dim=self.loss.outputsize_multiplier,
             dropout=dropout,
-            layernorm=layernorm,
+            # A LayerNorm here would normalize the outputs of each step: with a
+            # single output it always returns its bias, which cuts off the
+            # encoder, the decoder and the exogenous inputs. Only checkpoints
+            # saved with that layer keep it.
+            layernorm=layernorm and _legacy_temporal_decoder_norm,
         )
 
         # Global skip connection
         self.global_skip = nn.Linear(
             in_features=input_size, out_features=h * self.loss.outputsize_multiplier
         )
+
+    @classmethod
+    def _upgrade_hparams(cls, hparams):
+        # Checkpoints saved while the temporal decoder was normalized have no
+        # `_legacy_temporal_decoder_norm` and need that layer.
+        hparams.setdefault("_legacy_temporal_decoder_norm", True)
 
     def forward(self, windows_batch):
         # Parse windows_batch
