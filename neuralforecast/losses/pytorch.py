@@ -3439,7 +3439,7 @@ class sCRPS(BasePointLoss):
             mask = torch.ones_like(y)
 
         mql = self.mql(y=y, y_hat=y_hat, mask=mask, y_insample=y_insample)
-        norm = torch.sum(torch.abs(y) * mask)
+        norm = torch.sum(torch.where(mask.bool(), torch.abs(y), 0.0))
         unmean = torch.sum(mask)
         scrps = 2 * mql * unmean / (norm + 1e-5)
         return scrps
