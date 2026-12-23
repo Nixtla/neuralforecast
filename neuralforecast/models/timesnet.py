@@ -54,10 +54,12 @@ def FFT_for_Period(x, k=2):
     # [B, T, C]
     xf = torch.fft.rfft(x, dim=1)
     # find period by amplitudes
-    frequency_list = abs(xf).mean(0).mean(-1)
-    frequency_list[0] = 0
+    # the zero frequency is not a period, and a series of length T
+    # only has T // 2 other frequencies to choose from
+    frequency_list = abs(xf).mean(0).mean(-1)[1:]
+    k = min(k, frequency_list.shape[0])
     _, top_list = torch.topk(frequency_list, k)
-    top_list = top_list.detach().cpu().numpy()
+    top_list = top_list.detach().cpu().numpy() + 1
     period = x.shape[1] // top_list
     return period, abs(xf).mean(-1)[:, top_list]
 
@@ -84,8 +86,7 @@ class TimesBlock(nn.Module):
         period_list, period_weight = FFT_for_Period(x, self.k)
 
         res = []
-        for i in range(self.k):
-            period = period_list[i]
+        for period in period_list:
             # padding
             if (self.input_size + self.h) % period != 0:
                 length = (((self.input_size + self.h) // period) + 1) * period
