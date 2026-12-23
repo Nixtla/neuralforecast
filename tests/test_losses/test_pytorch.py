@@ -683,6 +683,20 @@ def test_scrps_norm_ignores_masked_points():
     torch.testing.assert_close(base, unmasked)
 
 
+@pytest.mark.parametrize("bad", [float("nan"), float("inf")])
+def test_scrps_ignores_nonfinite_masked_targets(bad):
+    y = torch.tensor([[[2.0], [bad]]])
+    y_hat = torch.tensor([[[[1.0]], [[4.0]]]])
+    mask = torch.tensor([[[1.0], [0.0]]])
+    loss = sCRPS(quantiles=[0.5])
+
+    result = loss(y=y, y_hat=y_hat, y_insample=None, mask=mask)
+    unmasked = loss(y=y[:, :1], y_hat=y_hat[:, :1], y_insample=None)
+
+    assert torch.isfinite(result)
+    torch.testing.assert_close(result, unmasked)
+
+
 # The distribution mean is only needed at prediction, so the training loss must
 # not compute it. For ISQF it is a 1000-sample estimate.
 def test_DistributionLoss_training_step_skips_distribution_mean():
