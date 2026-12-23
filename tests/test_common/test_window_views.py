@@ -178,3 +178,205 @@ def test_batch_padding_keeps_training_windows():
         return sampled["temporal"]
 
     torch.testing.assert_close(train_windows(batch), train_windows(full))
+
+
+@pytest.mark.parametrize("step_size", [1, 2, 3, 7])
+@pytest.mark.parametrize("start_padding_enabled", [False, True])
+@pytest.mark.parametrize("short_len,long_len", [(10, 40), (10, 41), (10, 14)])
+def test_batch_padding_keeps_training_windows_with_step_size(
+    step_size, start_padding_enabled, short_len, long_len
+):
+    from neuralforecast.tsdataset import TimeSeriesDataModule, TimeSeriesDataset
+
+    lengths = {"a_short": short_len, "b_long": long_len}
+    df = pd.concat(
+        pd.DataFrame(
+            {
+                "unique_id": uid,
+                "ds": np.arange(n),
+                "y": np.arange(1.0, n + 1),
+            }
+        )
+        for uid, n in lengths.items()
+    )
+    dataset, *_ = TimeSeriesDataset.from_df(df)
+    loader = TimeSeriesDataModule(
+        dataset, batch_size=1, shuffle_train=False
+    ).train_dataloader()
+    batch = next(iter(loader))
+    assert batch["temporal"].shape[-1] == short_len
+
+    full = {k: v for k, v in batch.items() if k != "max_size"}
+    full["temporal"] = torch.nn.functional.pad(
+        batch["temporal"], (dataset.max_size - short_len, 0)
+    )
+
+    model = MLP(
+        h=3,
+        input_size=6,
+        step_size=step_size,
+        start_padding_enabled=start_padding_enabled,
+    )
+
+    def train_windows(b, check_storage=False):
+        windows, static, static_cols, cond, _, cols = model._create_windows(
+            b, step="train"
+        )
+        if check_storage:
+            max_len = short_len + (model.input_size - 1) + (step_size - 1) + model.h
+            assert windows.untyped_storage().nbytes() <= 1 * 2 * max_len * 4
+            if long_len >= 40:
+                assert (
+                    windows.untyped_storage().nbytes()
+                    < 1 * 2 * (long_len + model.h) * 4
+                )
+        idxs = torch.arange(len(cond))
+        sampled = model._sample_windows(windows, static, static_cols, cols, idxs, cond)
+        return sampled["temporal"]
+
+    torch.testing.assert_close(
+        train_windows(batch, check_storage=True), train_windows(full)
+    )
+
+
+@pytest.mark.parametrize("start_padding_enabled", [False, True])
+def test_batch_padding_keeps_training_windows_with_val_test_and_sample_weight(
+    start_padding_enabled,
+):
+    from neuralforecast.tsdataset import TimeSeriesDataModule, TimeSeriesDataset
+
+    lengths = {"a_short": 14, "b_long": 41}
+    df = pd.concat(
+        pd.DataFrame(
+            {
+                "unique_id": uid,
+                "ds": np.arange(n),
+                "y": np.arange(1.0, n + 1),
+                "sample_weight": np.arange(1.0, n + 1) / 10.0,
+            }
+        )
+        for uid, n in lengths.items()
+    )
+    dataset, *_ = TimeSeriesDataset.from_df(df)
+    loader = TimeSeriesDataModule(
+        dataset, batch_size=1, shuffle_train=False
+    ).train_dataloader()
+    batch = next(iter(loader))
+
+    full = {k: v for k, v in batch.items() if k != "max_size"}
+    full["temporal"] = torch.nn.functional.pad(
+        batch["temporal"], (dataset.max_size - lengths["a_short"], 0)
+    )
+
+    model = MLP(
+        h=3,
+        input_size=6,
+        step_size=3,
+        start_padding_enabled=start_padding_enabled,
+    )
+    model.val_size, model.test_size = 4, 2
+
+    def train_sample(b):
+        windows, static, static_cols, cond, weights, cols = model._create_windows(
+            b, step="train"
+        )
+        idxs = torch.arange(len(cond))
+        return model._sample_windows(
+            windows, static, static_cols, cols, idxs, cond, weights
+        )
+
+    sb, sf = train_sample(batch), train_sample(full)
+    torch.testing.assert_close(sb["temporal"], sf["temporal"])
+    torch.testing.assert_close(sb["sample_weight"], sf["sample_weight"])
+
+
+@pytest.mark.parametrize("step_size", [1, 2, 3])
+@pytest.mark.parametrize("short_len,long_len", [(12, 40), (10, 14)])
+def test_batch_padding_keeps_val_windows(step_size, short_len, long_len):
+    from neuralforecast.tsdataset import TimeSeriesDataModule, TimeSeriesDataset
+
+    lengths = {"a_short": short_len, "b_long": long_len}
+    df = pd.concat(
+        pd.DataFrame(
+            {
+                "unique_id": uid,
+                "ds": np.arange(n),
+                "y": np.arange(1.0, n + 1),
+            }
+        )
+        for uid, n in lengths.items()
+    )
+    dataset, *_ = TimeSeriesDataset.from_df(df)
+    loader = TimeSeriesDataModule(dataset, valid_batch_size=1).val_dataloader()
+    batch = next(iter(loader))
+    assert batch["temporal"].shape[-1] == short_len
+
+    full = {k: v for k, v in batch.items() if k != "max_size"}
+    full["temporal"] = torch.nn.functional.pad(
+        batch["temporal"], (dataset.max_size - short_len, 0)
+    )
+
+    model = MLP(h=2, input_size=6, step_size=step_size)
+    model.val_size, model.test_size = 8, 2
+
+    def val_windows(b):
+        windows, static, static_cols, cond, _, cols = model._create_windows(
+            b, step="val"
+        )
+        idxs = torch.arange(len(cond))
+        sampled = model._sample_windows(windows, static, static_cols, cols, idxs, cond)
+        return sampled["temporal"]
+
+    torch.testing.assert_close(val_windows(batch), val_windows(full))
+
+
+def test_fit_valid_loss_independent_of_valid_batch_size():
+    # Validation loss is weighted by window count and all validation windows
+    # here share the same outsample mask count, so valid_batch_size must not
+    # alter valid_trajectories.
+    from neuralforecast import NeuralForecast
+
+    lengths = {"a": 12, "b": 13, "c": 41}
+    df = pd.concat(
+        pd.DataFrame(
+            {
+                "unique_id": uid,
+                "ds": np.arange(n),
+                "y": np.arange(1.0, n + 1),
+            }
+        )
+        for uid, n in lengths.items()
+    )
+
+    trajectories = {}
+    for valid_batch_size in [1, 3]:
+        nf = NeuralForecast(
+            models=[
+                MLP(
+                    h=2,
+                    input_size=6,
+                    step_size=3,
+                    start_padding_enabled=True,
+                    max_steps=2,
+                    val_check_steps=2,
+                    # Avoid StepLR float step_size error on torch 2.16 (PR #1858).
+                    num_lr_decays=1,
+                    batch_size=3,
+                    valid_batch_size=valid_batch_size,
+                    random_seed=42,
+                    accelerator="cpu",
+                    logger=False,
+                    enable_progress_bar=False,
+                    enable_checkpointing=False,
+                )
+            ],
+            freq=1,
+        )
+        nf.fit(df, val_size=8)
+        trajectories[valid_batch_size] = nf.models[0].valid_trajectories
+
+    assert len(trajectories[1]) == len(trajectories[3]) == 1
+    assert trajectories[1][0][0] == trajectories[3][0][0] == 2
+    assert trajectories[1][0][1] == pytest.approx(
+        trajectories[3][0][1], rel=1e-6, abs=1e-6
+    )
