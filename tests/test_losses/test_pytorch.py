@@ -232,6 +232,44 @@ def test_mixture_sample_picks_components_by_weight(loss_cls):
     assert high.float().mean().item() == pytest.approx(0.75, abs=0.02)
 
 
+# The correlation flags sum log-likelihoods over the group before the weighted
+# average, so masked steps have to be dropped before that sum.
+@pytest.mark.parametrize("weight", [1.0, 0.5])
+@pytest.mark.parametrize(
+    "batch_correlation, horizon_correlation",
+    [(False, True), (True, False), (True, True)],
+)
+@pytest.mark.parametrize("loss_cls", [PMM, GMM])
+def test_mixture_joint_likelihood_ignores_masked_steps(
+    loss_cls, batch_correlation, horizon_correlation, weight
+):
+    torch.manual_seed(0)
+    loss = loss_cls(
+        n_components=3,
+        batch_correlation=batch_correlation,
+        horizon_correlation=horizon_correlation,
+    )
+    n_params = len(loss.param_names) // loss.n_components
+    distr_args = tuple(1 + 5 * torch.rand(4, 6, 2, 3) for _ in range(n_params))
+    y = torch.randint(0, 10, (4, 6, 2)).float()
+
+    # Keep the first two windows and/or steps of the correlated dimensions
+    kept = (
+        slice(2 if batch_correlation else None),
+        slice(2 if horizon_correlation else None),
+    )
+    mask = torch.zeros_like(y)
+    mask[kept] = weight
+    expected = loss(y=y[kept], distr_args=tuple(arg[kept] for arg in distr_args))
+
+    actual = loss(y=y, distr_args=distr_args, mask=mask)
+    torch.testing.assert_close(actual, expected)
+
+    y_changed = torch.where(mask != 0, y, y + 1000)
+    actual = loss(y=y_changed, distr_args=distr_args, mask=mask)
+    torch.testing.assert_close(actual, expected)
+
+
 # Unit tests
 # Check that default quantile is set to 0.5 at initialization
 def test_HuberIQLoss_init_and_update():

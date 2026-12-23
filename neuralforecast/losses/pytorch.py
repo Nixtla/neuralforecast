@@ -2408,6 +2408,9 @@ class PMM(_BaseLoss):
         x = distr._pad(y)
         log_prob_x = distr.component_distribution.log_prob(x)
         log_mix_prob = torch.log_softmax(distr.mixture_distribution.logits, dim=-1)
+        if mask is not None:
+            # Masked steps must not enter the joint likelihood of their group
+            log_prob_x = torch.where(mask.unsqueeze(-1) != 0, log_prob_x, 0.0)
         if self.batch_correlation:
             log_prob_x = torch.sum(log_prob_x, dim=0, keepdim=True)
         if self.horizon_correlation:
@@ -2629,6 +2632,9 @@ class GMM(_BaseLoss):
         x = distr._pad(y)
         log_prob_x = distr.component_distribution.log_prob(x)
         log_mix_prob = torch.log_softmax(distr.mixture_distribution.logits, dim=-1)
+        if mask is not None:
+            # Masked steps must not enter the joint likelihood of their group
+            log_prob_x = torch.where(mask.unsqueeze(-1) != 0, log_prob_x, 0.0)
         if self.batch_correlation:
             log_prob_x = torch.sum(log_prob_x, dim=0, keepdim=True)
         if self.horizon_correlation:
