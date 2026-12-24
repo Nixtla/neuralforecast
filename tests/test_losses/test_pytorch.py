@@ -5,6 +5,7 @@ import torch
 import pytest
 
 from neuralforecast.losses.pytorch import (
+    BaseISQF,
     MAE,
     MAPE,
     MASE,
@@ -739,3 +740,35 @@ def test_isqf_zero_height_piece_has_finite_loss_and_grad(num_pieces):
     value.backward()
     assert torch.isfinite(value)
     assert torch.isfinite(x.grad).all()
+
+
+@pytest.mark.parametrize("num_pieces", [1, 5])
+@pytest.mark.parametrize("qk_y", [[0.0, 1.0, 2.0, 3.0], [0.0, 1.0, 1.0, 3.0]])
+def test_isqf_matches_numerical_reference(num_pieces, qk_y):
+    # The second case has a zero-height interval next to intervals with height.
+    # Observations: left tail, below, at and above the knot at 1, and right tail.
+    z = torch.tensor([-1.0, 0.5, 1.0, 1.5, 2.5, 4.0], dtype=torch.float64)
+    generator = torch.Generator().manual_seed(0)
+    knots, heights = torch.randn(
+        2, 3, num_pieces, dtype=torch.float64, generator=generator
+    )
+    distr = BaseISQF(
+        spline_knots=knots.expand(len(z), -1, -1),
+        spline_heights=heights.expand(len(z), -1, -1),
+        beta_l=torch.full_like(z, 1.5),
+        beta_r=torch.full_like(z, 2.0),
+        qk_y=torch.tensor(qk_y, dtype=torch.float64).expand(len(z), -1),
+        qk_x=torch.tensor([0.1, 0.3, 0.6, 0.9], dtype=torch.float64).expand(
+            len(z), -1
+        ),
+    )
+
+    # The CRPS is the integral over alpha of twice the quantile loss.
+    n = 100_000
+    alpha = ((torch.arange(n, dtype=torch.float64) + 0.5) / n).unsqueeze(-1)
+    quantiles = distr.quantile(alpha.expand(-1, len(z)))
+    crps = (2 * (alpha - (z < quantiles).double()) * (z - quantiles)).mean(dim=0)
+    cdf = (quantiles <= z).double().mean(dim=0)
+
+    torch.testing.assert_close(distr.crps(z), crps, atol=1e-4, rtol=0)
+    torch.testing.assert_close(distr.cdf(z), cdf, atol=1e-4, rtol=0)

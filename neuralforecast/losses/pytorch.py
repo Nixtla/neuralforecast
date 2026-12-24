@@ -1619,19 +1619,10 @@ class BaseISQF(Distribution):
                 mask_sum_s0, torch.logical_not(mask_sum_s0_minus)
             )
             # Compute (sk_x[s_0+1]-sk_x[s_0])/(sk_y[s_0+1]-sk_y[s_0])
-            # A piece has zero height when its quantile knots round to the same
-            # value (float32 at a large target scale). Divide safely, so neither
-            # the value nor its gradient is NaN.
-            has_height = delta_sk_y > 0
-            safe_delta_sk_y = torch.where(
-                has_height, delta_sk_y, torch.ones_like(delta_sk_y)
-            )
-            frac_s0 = torch.sum(
-                torch.where(
-                    has_height, mask_s0_only * delta_sk_x / safe_delta_sk_y, 0.0
-                ),
-                dim=-1,
-            )
+            # Pieces without height are handled below, so divide them by 1 to
+            # keep their value and gradient finite.
+            safe_delta_sk_y = torch.where(delta_sk_y > 0, delta_sk_y, 1.0)
+            frac_s0 = torch.sum((mask_s0_only * delta_sk_x) / safe_delta_sk_y, dim=-1)
 
             # Compute sk_x_{s_0}
             sk_x_s0 = torch.sum(mask_s0_only * sk_x, dim=-1)
@@ -1642,15 +1633,18 @@ class BaseISQF(Distribution):
         else:
             # num_pieces=1, ISQF reduces to IQF
             delta_qk_y = qk_y_plus - qk_y
-            has_height = delta_qk_y > 0
-            safe_delta_qk_y = torch.where(
-                has_height, delta_qk_y, torch.ones_like(delta_qk_y)
+            safe_delta_qk_y = torch.where(delta_qk_y > 0, delta_qk_y, 1.0)
+            alpha_tilde = qk_x + (z_expand - qk_y) / safe_delta_qk_y * (
+                qk_x_plus - qk_x
             )
-            alpha_tilde = qk_x + torch.where(
-                has_height, (z_expand - qk_y) / safe_delta_qk_y, 0.0
-            ) * (qk_x_plus - qk_x)
 
         alpha_tilde = torch.minimum(torch.maximum(alpha_tilde, qk_x), qk_x_plus)
+
+        # Two quantile knots can round to the same value (float32 at a large
+        # target scale). The CDF jumps there: the level is qk_x up to the knot
+        # and qk_x_plus above it.
+        jump = torch.where(z_expand > qk_y, qk_x_plus, qk_x)
+        alpha_tilde = torch.where(qk_y_plus > qk_y, alpha_tilde, jump)
 
         return alpha_tilde
 
