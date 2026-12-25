@@ -735,7 +735,7 @@ VALID_SIMULATION_METHODS = {"gaussian_copula", "schaake_shuffle"}
 
 
 def estimate_ar1_rho(y):
-    """Estimate AR(1) correlation coefficient from differenced series.
+    """Estimate AR(1) correlation coefficient (lag-1 autocorrelation) of a series.
 
     Args:
         y: 1-D tensor of historical values (may contain NaN).
@@ -749,9 +749,8 @@ def estimate_ar1_rho(y):
 def estimate_ar1_rho_batch(y_hist, max_chunk_values=2**22):
     """Estimate the AR(1) correlation coefficient of many series at once.
 
-    NaNs are dropped before differencing, so the values on both sides of a gap
-    are joined. Series with fewer than 3 observed values, or with constant
-    differences, get 0.
+    NaNs are dropped first, so the values on both sides of a gap are joined.
+    Constant series and series with fewer than 3 observed values get 0.
 
     Args:
         y_hist: list of 1-D tensors of any length (may contain NaN).
@@ -786,15 +785,17 @@ def _estimate_ar1_rho_padded(y_hist):
         list(y_hist), batch_first=True, padding_value=float("nan")
     )
     # Move the NaNs of each row to the end (a stable sort keeps the order of the
-    # observed values), so differencing joins the values around a gap.
+    # observed values), so the values around a gap are joined.
     isnan = torch.isnan(Y)
     order = torch.sort(isnan.to(torch.int8), dim=1, stable=True).indices
     Y = Y.gather(1, order)
     n_obs = (~isnan).sum(1)
-    y_diff = Y[:, 1:] - Y[:, :-1]
-    x, z = y_diff[:, :-1], y_diff[:, 1:]
-    # x and z hold n_obs - 2 valid values per row
-    m = (n_obs - 2).clamp(min=0)
+    # Shift each row to start at 0. Otherwise rounding in the mean can make a
+    # constant float32 series at a large level look correlated.
+    Y = Y - Y[:, :1]
+    x, z = Y[:, :-1], Y[:, 1:]
+    # x and z hold n_obs - 1 valid values per row
+    m = (n_obs - 1).clamp(min=0)
     valid = torch.arange(x.shape[1], device=Y.device).unsqueeze(0) < m.unsqueeze(1)
     x = torch.where(valid, x, 0.0)
     z = torch.where(valid, z, 0.0)
@@ -878,7 +879,7 @@ def gaussian_copula_sample(
     rhos = estimate_ar1_rho_batch(y_hist).to(dtype)  # (n_series,)
 
     # Build batched Toeplitz correlation matrices: (n_series, H, H)
-    R = rhos.abs().view(n_series, 1, 1) ** abs_diff.unsqueeze(0)
+    R = rhos.view(n_series, 1, 1) ** abs_diff.unsqueeze(0)
 
     # Batched Cholesky with progressive jitter for numerical stability.
     # torch.linalg.cholesky_ex returns (L, info) without raising; info[i] > 0

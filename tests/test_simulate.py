@@ -760,6 +760,15 @@ class TestSimulation:
 # ------------------------------------------------------------------
 # Unit tests for utility functions
 # ------------------------------------------------------------------
+def _ar1(phi, n=20_000):
+    """Simulate an AR(1) series with coefficient phi."""
+    noise = np.random.default_rng(0).standard_normal(n)
+    y = np.zeros(n)
+    for t in range(1, n):
+        y[t] = phi * y[t - 1] + noise[t]
+    return torch.from_numpy(y)
+
+
 class TestEstimateAR1Rho:
     def test_constant_series(self):
         """Constant series should return rho=0."""
@@ -793,15 +802,15 @@ class TestEstimateAR1Rho:
         rho = estimate_ar1_rho(y)
         assert -0.99 <= rho.item() <= 0.99
 
-    def test_alternating_differences(self):
-        """Differences that flip sign every step are perfectly anti-correlated."""
+    def test_alternating_series(self):
+        """Series that alternates between two values should be clamped to -0.99."""
         from neuralforecast.utils import estimate_ar1_rho
 
         y = torch.tensor([0.0, 1.0] * 10)
         assert estimate_ar1_rho(y).item() == pytest.approx(-0.99)
 
     def test_nan_gap_joins_neighbours(self):
-        """Values on both sides of a gap are differenced as if adjacent."""
+        """Values on both sides of a gap are treated as adjacent."""
         from neuralforecast.utils import estimate_ar1_rho
 
         y = torch.tensor([float("nan"), 0.0, 1.0, float("nan"), 0.0, 1.0, 0.0, 1.0])
@@ -851,16 +860,27 @@ class TestEstimateAR1Rho:
 
         assert estimate_ar1_rho_batch([]).shape == (0,)
 
-    def test_known_positive_autocorrelation(self):
-        """A smooth trending series should produce positive rho."""
+    def test_random_walk(self):
+        """Random walk should have rho close to 1."""
         from neuralforecast.utils import estimate_ar1_rho
 
-        torch.manual_seed(42)
-        y = torch.cumsum(torch.randn(200), dim=0)
-        rho = estimate_ar1_rho(y)
-        # Random walk differences have near-zero autocorrelation
-        # but the point is it should not crash and should be in bounds
-        assert -0.99 <= rho.item() <= 0.99
+        g = torch.Generator().manual_seed(42)
+        y = torch.cumsum(torch.randn(200, generator=g), dim=0)
+        assert estimate_ar1_rho(y).item() > 0.9
+
+    @pytest.mark.parametrize("phi", [-0.5, 0.0, 0.5, 0.9])
+    def test_recovers_ar1_coefficient(self, phi):
+        """Estimate should match the coefficient used to simulate the series."""
+        from neuralforecast.utils import estimate_ar1_rho
+
+        assert estimate_ar1_rho(_ar1(phi)).item() == pytest.approx(phi, abs=0.03)
+
+    def test_constant_series_at_large_level(self):
+        """Float32 rounding at a large level should not look like correlation."""
+        from neuralforecast.utils import estimate_ar1_rho
+
+        y = torch.full((1_000,), 1234567.8, dtype=torch.float32)
+        assert estimate_ar1_rho(y).item() == 0.0
 
 
 def test_extract_y_hist_matches_indptr_slices():
@@ -973,6 +993,22 @@ class TestGaussianCopulaSample:
         result = gaussian_copula_sample(qp, qv, y_hist, 20, seed=0)
         assert not torch.any(torch.isnan(result))
         assert not torch.any(torch.isinf(result))
+
+    @pytest.mark.parametrize("phi", [-0.5, 0.0, 0.5, 0.9])
+    def test_paths_match_history_correlation(self, phi):
+        """Consecutive steps of the paths should be as correlated as the history."""
+        from neuralforecast.utils import gaussian_copula_sample
+
+        H = 8
+        levels = torch.linspace(0.01, 0.99, 99, dtype=torch.float64)
+        # Uniform marginals, so corrcoef gives the rank correlation
+        paths = gaussian_copula_sample(
+            levels, levels.expand(1, H, -1), [_ar1(phi)], n_paths=4_000, seed=0
+        )[0]
+        corr = np.corrcoef(paths.numpy(), rowvar=False).diagonal(1).mean()
+        # Rank correlation of a bivariate normal with correlation phi
+        expected = 6 / np.pi * np.arcsin(phi / 2)
+        assert corr == pytest.approx(expected, abs=0.04)
 
 
 class TestSchaakeShuffleSample:
