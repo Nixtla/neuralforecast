@@ -164,7 +164,7 @@ def std_statistics(x, mask, dim=-1, eps=1e-6):
     For example, for `base_windows` models, the scaled features are obtained as (with dim=1):
 
     ```math
-    \mathbf{z} = (\mathbf{x}_{[B,T,C]}-\bar{\mathbf{x}}_{[B,1,C]})/\hat{\sigma}_{[B,1,C]}
+    \\mathbf{z} = (\\mathbf{x}_{[B,T,C]}-\\bar{\\mathbf{x}}_{[B,1,C]})/\\hat{\\sigma}_{[B,1,C]}
     ```
 
     Args:
@@ -178,8 +178,27 @@ def std_statistics(x, mask, dim=-1, eps=1e-6):
     Returns:
         torch.Tensor: Same shape as `x`, except scaled.
     """
-    x_means = masked_mean(x=x, mask=mask, dim=dim)
-    x_stds = torch.sqrt(masked_mean(x=(x - x_means) ** 2, mask=mask, dim=dim))
+    valid = (~(mask < 1)) & ~torch.isnan(x)
+    n = valid.sum(dim=dim, keepdim=True)
+    denom = n.clamp_min(1)
+    x0 = torch.where(valid, x, torch.zeros((), dtype=x.dtype, device=x.device))
+    if x.dtype in (torch.float16, torch.bfloat16):
+        x032 = x0.to(torch.float32)
+        denom32 = denom.to(torch.float32)
+        x_means = x032.sum(dim=dim, keepdim=True) / denom32
+        x_means = torch.nan_to_num(x_means, nan=0.0)
+        var = (((x032 - x_means) * valid.to(torch.float32)) ** 2).sum(
+            dim=dim, keepdim=True
+        ) / denom32
+        x_stds = torch.sqrt(torch.nan_to_num(var, nan=0.0))
+        x_means = x_means.to(x.dtype)
+        x_stds = x_stds.to(x.dtype)
+    else:
+        x_means = x0.sum(dim=dim, keepdim=True) / denom
+        x_means = torch.nan_to_num(x_means, nan=0.0)
+        m = valid.to(x.dtype)
+        var = (((x0 - x_means) * m) ** 2).sum(dim=dim, keepdim=True) / denom
+        x_stds = torch.sqrt(torch.nan_to_num(var, nan=0.0))
 
     # Protect against division by zero
     x_stds[x_stds == 0] = 1.0

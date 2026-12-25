@@ -1550,6 +1550,26 @@ class BaseModel(pl.LightningModule, metaclass=_RNGIsolatedMeta):
             raise ValueError(f"Unknown step {step}")
 
     def _normalization(self, windows, y_idx):
+        if self.scaler.scaler_type == "identity":
+            temporal = windows["temporal"]  # [Ws, L + h, C, n_series]
+            temporal_cols = windows["temporal_cols"]
+            temporal_data_cols = self._get_temporal_exogenous_cols(
+                temporal_cols=temporal_cols
+            )
+            temporal_idxs = get_indexer_raise_missing(temporal_cols, temporal_data_cols)
+            temporal_idxs = np.append(y_idx, temporal_idxs)
+            shape = [
+                temporal.shape[0],
+                temporal.shape[1],
+                len(temporal_idxs),
+                temporal.shape[3],
+            ]
+            shape[self.scaler.dim] = 1
+            # Match identity_statistics: float32 shift/scale regardless of input dtype.
+            self.scaler.x_shift = torch.zeros(shape, device=temporal.device)
+            self.scaler.x_scale = torch.ones(shape, device=temporal.device)
+            return windows
+
         # windows are already filtered by train/validation/test
         # from the `create_windows_method` nor leakage risk
         temporal = windows["temporal"]  # [Ws, L + h, C, n_series]
@@ -1579,6 +1599,9 @@ class BaseModel(pl.LightningModule, metaclass=_RNGIsolatedMeta):
         return windows
 
     def _inv_normalization(self, y_hat, y_idx):
+        if self.scaler.scaler_type == "identity":
+            return y_hat
+
         # Receives window predictions [Ws, h, output, n_series]
         # Broadcasts scale if necessary and inverts normalization
         add_channel_dim = y_hat.ndim > 3
