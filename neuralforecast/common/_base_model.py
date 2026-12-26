@@ -495,7 +495,6 @@ class BaseModel(pl.LightningModule, metaclass=_RNGIsolatedMeta):
         # For recurrent models we need one additional input as we need to shift insample_y to use it as input
         if self.RECURRENT:
             input_size += 1
-            inference_input_size += 1
 
         # Attributes needed for recurrent models
         self.horizon_backup = h
@@ -512,7 +511,8 @@ class BaseModel(pl.LightningModule, metaclass=_RNGIsolatedMeta):
                 )
                 h_train = h
             self.h_train = h_train
-            self.inference_input_size = inference_input_size
+            # Not added to the argument itself: save_hyperparameters stores it
+            self.inference_input_size = inference_input_size + 1
             self.rnn_state = None
             self.maintain_state = False
 
