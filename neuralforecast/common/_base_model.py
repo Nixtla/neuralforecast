@@ -2710,7 +2710,7 @@ class BaseModel(pl.LightningModule, metaclass=_RNGIsolatedMeta):
                 y_idx=batch["y_idx"],
             )
             valid_losses.append(valid_loss_batch)
-            batch_sizes.append(len(output_batch))
+            batch_sizes.append(len(w_idxs))
 
         valid_loss = torch.stack(valid_losses)
         batch_sizes = torch.tensor(batch_sizes, device=valid_loss.device)
