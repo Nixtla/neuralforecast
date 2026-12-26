@@ -290,3 +290,26 @@ def test_deepar_hist_exog_fit_predict_without_future_history(h_train, mixed):
     forecasts = predictions.filter(like="DeepAR")
     assert not forecasts.empty
     assert np.isfinite(forecasts.to_numpy()).all()
+
+
+@pytest.mark.parametrize("inference_input_size", [None, 7])
+def test_deepar_save_load_keeps_inference_input_size(tmp_path, inference_input_size):
+    df = pd.DataFrame(
+        {
+            "unique_id": "a",
+            "ds": pd.date_range("2020-01-01", periods=24, freq="D"),
+            "y": np.sin(np.arange(24) / 3.0),
+        }
+    )
+    kwargs = {}
+    if inference_input_size is not None:
+        kwargs["inference_input_size"] = inference_input_size
+    nf = NeuralForecast(models=[_small_deepar(**kwargs)], freq="D")
+    nf.fit(df=df)
+    expected = nf.predict()
+
+    nf.save(str(tmp_path), overwrite=True)
+    loaded = NeuralForecast.load(str(tmp_path))
+
+    assert loaded.models[0].inference_input_size == nf.models[0].inference_input_size
+    pd.testing.assert_frame_equal(loaded.predict(), expected)
