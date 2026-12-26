@@ -722,7 +722,7 @@ def quantiles_to_level(quantiles: List[float]) -> List[Union[int, float]]:
     return sorted(
         set(
             [
-                int(round(100 - 200 * (q * (q < 0.5) + (1 - q) * (q >= 0.5)), 2))
+                _format_level(100 - 200 * (q * (q < 0.5) + (1 - q) * (q >= 0.5)))
                 for q in quantiles_set
             ]
         )
