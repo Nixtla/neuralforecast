@@ -814,6 +814,11 @@ class TFT(BaseModel):
         )
         if len(self.futr_exog_list) < 1:
             hist_exog_list += ["repeated_target"]
+            # Forward puts the repeated input before the observed targets.
+            # Move its weight to the last column to retain the reported order.
+            order = list(range(len(hist_exog_list)))
+            order.append(order.pop(self.hist_exog_size))
+            hist_vsn_wgts = hist_vsn_wgts[..., order]
         hist_vsn_imp = pd.DataFrame(
             self.mean_on_batch(hist_vsn_wgts).cpu().numpy(), columns=hist_exog_list
         )
