@@ -9,6 +9,7 @@ from neuralforecast.common._modules import (
     PositionalEmbedding,
     RevIN,
     RevINMultivariate,
+    TemporalConvolutionEncoder,
     TransDecoderLayer,
     TransEncoderLayer,
     TriangularCausalMask,
@@ -317,3 +318,22 @@ def test_positional_embedding_ignores_legacy_saved_table():
     embedding.load_state_dict({"pe": torch.zeros_like(table)}, strict=True)
 
     torch.testing.assert_close(embedding.pe, table, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "kernel_size, expected",
+    [(1, [1, 2, 3, 4, 5, 6]), (3, [1, 3, 7, 12, 19, 27])],
+)
+def test_temporal_convolutions_preserve_causal_steps(kernel_size, expected):
+    encoder = TemporalConvolutionEncoder(
+        in_channels=1, out_channels=1, kernel_size=kernel_size, dilations=[1, 2]
+    )
+    for layer in encoder.tcn:
+        nn.init.ones_(layer.conv.weight)
+        nn.init.zeros_(layer.conv.bias)
+
+    x = torch.arange(1.0, 7.0).view(1, 6, 1).requires_grad_()
+    output = encoder(x)
+    torch.testing.assert_close(output, x.new_tensor(expected).view_as(x))
+    output.sum().backward()
+    assert torch.all(x.grad > 0)
