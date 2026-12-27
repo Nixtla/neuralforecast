@@ -360,8 +360,12 @@ class RMSE(BasePointLoss):
         """
         losses = (y - y_hat) ** 2
         weights = self._compute_weights(y=y, mask=mask)
-        losses = _weighted_mean(losses=losses, weights=weights)
-        return torch.sqrt(losses)
+        mse = _weighted_mean(losses=losses, weights=weights)
+        # sqrt has an infinite derivative at zero. Select the zero subgradient
+        # for a perfect forecast without shifting small, nonzero errors.
+        zero = mse == 0
+        safe_mse = torch.where(zero, torch.ones_like(mse), mse)
+        return torch.where(zero, torch.zeros_like(mse), torch.sqrt(safe_mse))
 
 
 class MAPE(BasePointLoss):
