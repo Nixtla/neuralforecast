@@ -196,6 +196,8 @@ class Chomp1d(nn.Module):
         self.horizon = horizon
 
     def forward(self, x):
+        if self.horizon == 0:
+            return x.contiguous()
         return x[:, :, : -self.horizon].contiguous()
 
 
