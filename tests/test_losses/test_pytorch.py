@@ -427,6 +427,26 @@ def test_losses_do_not_hide_diverged_predictions(loss_cls, bad_value):
     assert not torch.isfinite(loss), f"{loss_cls} reported {loss.item()}"
 
 
+@pytest.mark.parametrize(
+    "prediction, mask, expected_loss, expected_grad",
+    [
+        ([0.0, 0.0], [1.0, 1.0], 0.0, [0.0, 0.0]),
+        ([3.0, -4.0], [0.0, 0.0], 0.0, [0.0, 0.0]),
+        ([1.0, -1.0], [1.0, 1.0], 1.0, [0.5, -0.5]),
+        ([1e-10, 0.0], [1.0, 0.0], 1e-10, [1.0, 0.0]),
+    ],
+    ids=["exact", "fully-masked", "ordinary", "small-error"],
+)
+def test_rmse_gradient(prediction, mask, expected_loss, expected_grad):
+    y_hat = torch.tensor(prediction, dtype=torch.float64).view(1, 2, 1).requires_grad_()
+    weights = torch.tensor(mask).view_as(y_hat)
+    loss = RMSE()(y=torch.zeros_like(y_hat), y_hat=y_hat, mask=weights)
+    loss.backward()
+
+    assert loss.item() == pytest.approx(expected_loss, abs=0)
+    assert y_hat.grad.flatten().tolist() == pytest.approx(expected_grad)
+
+
 def test_masked_out_infinity_does_not_leak():
     # The masked-out point is +inf; inf * 0 = nan would contaminate the whole
     # reduction, so zero-weight entries have to be dropped before multiplying.
