@@ -2535,31 +2535,37 @@ class NeuralForecast:
                 fcsts = pd.DataFrame(fcsts, columns=cols)
             fcsts_df = ufp.horizontal_concat([fcsts_df, fcsts])
 
-            # Add original input df's y to forecasts DataFrame
-            if df is None:
-                # Reconstruct the target from the stored dataset. The dataset's
-                # temporal values are scaled, so undo any target scaling.
-                target_column = self.dataset.temporal[:, self.dataset.y_idx]
+            # Only timestamps appearing in the forecast can contribute targets.
+            # Keep the join on both keys for staggered series and overlapping windows.
+            forecast_times = fcsts_df[time_col]
+            if isinstance(forecast_times, pl_Series):
+                times = df[time_col] if df is not None else pl_Series(time_col, self.ds)
+                keep = times.is_in(forecast_times.implode())
+            else:
+                times = df[time_col] if df is not None else pd.Series(self.ds)
+                keep = times.isin(forecast_times)
+            if df is not None:
+                # Preserve the original precision and any masked missing values.
+                targets = ufp.filter_with_mask(df[[id_col, time_col, target_col]], keep)
+            else:
+                # Stored rows are grouped by series. The indexed copy lets us
+                # undo scaling in place without changing the fitted dataset.
+                rows = np.flatnonzero(keep)
+                indptr = self.dataset.indptr
+                groups = np.searchsorted(indptr[1:], rows, side="right")
+                target_values = self.dataset.temporal[:, self.dataset.y_idx].numpy()[rows]
                 if self.scalers_:
                     target_values = self._scalers_target_inverse_transform(
-                        target_column.clone().numpy().reshape(-1, 1),
-                        self.dataset.indptr,
+                        target_values.reshape(-1, 1), np.searchsorted(rows, indptr)
                     ).reshape(-1)
-                else:
-                    target_values = target_column.numpy()
-                df = type(fcsts_df)(
+                targets = type(fcsts_df)(
                     {
-                        id_col: ufp.repeat(self.uids, np.diff(self.dataset.indptr)),
-                        time_col: self.ds,
+                        id_col: ufp.take_rows(self.uids, groups),
+                        time_col: self.ds[rows],
                         target_col: target_values,
                     }
                 )
-            return ufp.join(
-                fcsts_df,
-                df[[id_col, time_col, target_col]],
-                how="left",
-                on=[id_col, time_col],
-            )
+            return ufp.join(fcsts_df, targets, how="left", on=[id_col, time_col])
         finally:
             if restore_fitted_state:
                 for attr, value in _snapshot.items():
