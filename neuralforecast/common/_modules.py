@@ -844,7 +844,7 @@ class PositionalEmbedding(nn.Module):
         ).exp()
 
         pe[:, 0::2] = torch.sin(position * div_term)
-        pe[:, 1::2] = torch.cos(position * div_term)
+        pe[:, 1::2] = torch.cos(position * div_term[: hidden_size // 2])
 
         pe = pe.unsqueeze(0)
         self.register_buffer("pe", pe, persistent=False)
@@ -971,7 +971,7 @@ class FixedEmbedding(nn.Module):
         ).exp()
 
         w[:, 0::2] = torch.sin(position * div_term)
-        w[:, 1::2] = torch.cos(position * div_term)
+        w[:, 1::2] = torch.cos(position * div_term[: d_model // 2])
 
         self.emb = nn.Embedding(c_in, d_model)
         self.emb.weight = nn.Parameter(w, requires_grad=False)
