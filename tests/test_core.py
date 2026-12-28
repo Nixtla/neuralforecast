@@ -21,6 +21,7 @@ import polars.testing
 import pytest
 import s3fs
 import torch
+import utilsforecast.processing as ufp
 from coreforecast.grouped_array import GroupedArray
 from ray import tune
 
@@ -274,6 +275,54 @@ def test_cross_validation_without_df_uses_stored_dataset(
     cv_no_df = nf.cross_validation(use_init_models=True)
     cv_with_df = nf.cross_validation(df, use_init_models=True, **col_kwargs)
     assert_frame_equal(cv_no_df, cv_with_df)
+
+
+@pytest.mark.parametrize("stored", [True, False])
+@pytest.mark.parametrize("use_polars", [True, False])
+def test_cross_validation_joins_only_forecast_times(stored, use_polars):
+    # Staggered series, one missing timestamp and a masked target in two windows.
+    times = np.r_[np.arange(22), np.arange(3, 17), 18, 19]
+    df = pd.DataFrame({
+        "series": np.repeat(["b", "a"], [22, 16]),
+        "t": times,
+        "value": np.arange(len(times)) + 0.123456789,
+        "available_mask": 1,
+    })
+    df.loc[19, ["value", "available_mask"]] = [np.nan, 0]
+    df = df.sample(frac=1, random_state=7)
+    if use_polars:
+        df = polars.from_pandas(df)
+
+    cols = dict(id_col="series", time_col="t", target_col="value")
+    model = MLP(
+        h=3, input_size=4, hidden_size=8, max_steps=1, accelerator="cpu",
+        enable_progress_bar=False, logger=False,
+    )
+    nf = NeuralForecast(models=[model], freq=1)
+    nf.fit(df, **cols)
+    with patch.object(ufp, "join", wraps=ufp.join) as join:
+        cv = nf.cross_validation(
+            None if stored else df, n_windows=3, step_size=2, use_fitted=True,
+            **({} if stored else cols),
+        )
+
+    # The supplied frame retains float64 precision and nulls. Stored data
+    # uses the float32 targets with masked missing values already filled.
+    targets = df[["series", "t", "value"]]
+    if stored:
+        if use_polars:
+            targets = targets.with_columns(
+                polars.col("value").fill_null(0).cast(polars.Float32)
+            )
+        else:
+            targets = targets.assign(value=targets.value.fillna(0).astype(np.float32))
+    left, right = join.call_args.args
+    expected = ufp.join(left, targets, on=["series", "t"], how="left")
+    if use_polars:
+        polars.testing.assert_frame_equal(cv, expected, check_exact=True)
+    else:
+        pd.testing.assert_frame_equal(cv, expected, check_exact=True)
+    assert set(right["t"]) <= set(cv["t"])
 
 
 def test_cross_validation_local_scaler_ignores_test_targets():
