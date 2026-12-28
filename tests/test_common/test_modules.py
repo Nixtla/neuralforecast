@@ -4,6 +4,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from neuralforecast.common._modules import (
+    FixedEmbedding,
     FullAttention,
     MLP,
     PositionalEmbedding,
@@ -307,6 +308,24 @@ def test_trans_encoder_layer_matches_conv1x1_ffn(training):
     torch.manual_seed(1)
     out, _ = layer(inputs)
     torch.testing.assert_close(out, expected)
+
+
+@pytest.mark.parametrize("width", [1, 3, 7, 8])
+@pytest.mark.parametrize("embedding", [PositionalEmbedding, FixedEmbedding])
+def test_sinusoidal_embedding_widths(embedding, width):
+    positions = torch.arange(5).unsqueeze(0)
+    if embedding is PositionalEmbedding:
+        table = embedding(hidden_size=width, max_len=5)
+    else:
+        table = embedding(c_in=5, d_model=width)
+
+    # Each pair uses one frequency. An odd final channel is a sine.
+    columns = []
+    for channel in range(width):
+        period = 10000 ** (2 * (channel // 2) / width)
+        function = torch.sin if channel % 2 == 0 else torch.cos
+        columns.append(function(positions / period))
+    torch.testing.assert_close(table(positions), torch.stack(columns, dim=-1))
 
 
 def test_positional_embedding_ignores_legacy_saved_table():
