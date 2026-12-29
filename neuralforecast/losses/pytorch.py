@@ -879,7 +879,9 @@ class IQLoss(QuantileLoss):
         if not self.has_sampled:
             self._init_sampling_distribution(device)
 
-        quantiles = self.sampling_distr.sample(sample_size)
+        quantiles = self.sampling_distr.sample(sample_size).to(
+            self.quantile_layer.output_layer[0].weight
+        )
         self.q = quantiles.squeeze(-1)
         self.has_sampled = True
         self.has_predicted = False
@@ -3268,7 +3270,9 @@ class HuberIQLoss(HuberQLoss):
         if not self.has_sampled:
             self._init_sampling_distribution(device)
 
-        quantiles = self.sampling_distr.sample(sample_size)
+        quantiles = self.sampling_distr.sample(sample_size).to(
+            self.quantile_layer.output_layer[0].weight
+        )
         self.q = quantiles.squeeze(-1)
         self.has_sampled = True
         self.has_predicted = False

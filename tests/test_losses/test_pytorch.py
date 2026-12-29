@@ -242,6 +242,38 @@ def test_HuberIQLoss_init_and_update():
     assert check.q == 0.7
 
 
+@pytest.mark.parametrize("loss_cls", [IQLoss, HuberIQLoss])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_iqloss_sampled_quantiles_match_prediction_dtype(loss_cls, dtype):
+    loss = loss_cls().to(dtype)
+    inputs = torch.ones(2, 3, 1, dtype=dtype, requires_grad=True)
+    prediction = loss.domain_map(inputs)
+    loss(y=torch.zeros_like(inputs), y_hat=prediction).backward()
+
+    assert loss.q.dtype == prediction.dtype == dtype
+    assert loss.q.device == inputs.device
+    assert torch.isfinite(inputs.grad).all()
+    for parameter in loss.quantile_layer.parameters():
+        assert torch.isfinite(parameter.grad).all()
+
+    loss.eval()
+    loss.update_quantile([0.7])
+    torch.testing.assert_close(loss.domain_map(inputs), loss.domain_map(inputs))
+    assert loss.q == 0.7
+
+
+@pytest.mark.parametrize("loss_cls", [IQLoss, HuberIQLoss])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_iqloss_float32_layer_accepts_lower_precision_predictions(loss_cls, dtype):
+    loss = loss_cls().float()
+    inputs = torch.ones(2, 3, 1, dtype=dtype, requires_grad=True)
+    prediction = loss.domain_map(inputs)
+    loss(y=torch.zeros_like(prediction), y_hat=prediction).backward()
+
+    assert prediction.dtype == loss.q.dtype == torch.float32
+    assert torch.isfinite(inputs.grad).all()
+
+
 # Once predict() has fixed the quantile, eval mode keeps using it and
 # training mode samples quantiles again.
 @pytest.mark.parametrize("loss_cls", [IQLoss, HuberIQLoss])
