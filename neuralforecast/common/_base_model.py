@@ -1180,13 +1180,12 @@ class BaseModel(pl.LightningModule, metaclass=_RNGIsolatedMeta):
     def on_validation_epoch_end(self):
         if self.val_size == 0:
             return
-        # Each entry is a (weighted_loss_sum, window_count) pair. Summing both
-        # gives a window-count-weighted mean across this rank's validation
-        # batches; all_gather then combines the ranks.
+        # Aggregate numerators and their matching denominators across batches
+        # and devices, including batches with no observed targets.
         stacked = torch.stack(self.validation_step_outputs)
         totals = self.all_gather(stacked.sum(dim=0)).reshape(-1, 2).sum(dim=0)
         loss_sum, count = totals.tolist()
-        avg_loss = loss_sum / count
+        avg_loss = loss_sum / count if count else 0.0
         if not math.isfinite(avg_loss):
             # `ptl/val_loss` is the metric hyperparameter search ranks trials on.
             # A diverged model must rank worst, so report +inf: nan does not
@@ -1198,11 +1197,10 @@ class BaseModel(pl.LightningModule, metaclass=_RNGIsolatedMeta):
                 "and the input data for extreme values."
             )
             avg_loss = float("inf")
-        self.log(
-            "ptl/val_loss",
-            avg_loss,
-            batch_size=int(count),
-        )
+        # Both metrics are already aggregated. Local weights can be fractional
+        # or zero, so they cannot serve as Lightning's batch size.
+        self.log("valid_loss", avg_loss, batch_size=1, prog_bar=True, on_epoch=True)
+        self.log("ptl/val_loss", avg_loss, batch_size=1)
         if self._trainer is None or not self.trainer.sanity_checking:
             self.valid_trajectories.append((self.global_step, avg_loss))
         self.validation_step_outputs.clear()  # free memory (compute `avg_loss` per epoch)
@@ -2644,7 +2642,7 @@ class BaseModel(pl.LightningModule, metaclass=_RNGIsolatedMeta):
         n_batches = int(np.ceil(n_windows / windows_batch_size))
 
         valid_losses = []
-        batch_sizes = []
+        denominators = []
         for i in range(n_batches):
             # Create and normalize windows [Ws, L + h, C, n_series]
             w_idxs = torch.arange(
@@ -2710,30 +2708,28 @@ class BaseModel(pl.LightningModule, metaclass=_RNGIsolatedMeta):
                 y_idx=batch["y_idx"],
             )
             valid_losses.append(valid_loss_batch)
-            batch_sizes.append(len(output_batch))
+            if type(self.valid_loss) in (losses.MAE, losses.MSE):
+                # Match the weight of the observed targets used by each mean.
+                weights = outsample_mask
+                if self.valid_loss.horizon_weight is not None:
+                    weights = self.valid_loss._compute_weights(
+                        original_outsample_y, outsample_mask
+                    )
+                denominators.append(
+                    weights.sum(dtype=torch.promote_types(weights.dtype, torch.float32))
+                )
+            else:
+                denominators.append(
+                    valid_loss_batch.new_tensor(len(output_batch), dtype=torch.long)
+                )
 
-        valid_loss = torch.stack(valid_losses)
-        batch_sizes = torch.tensor(batch_sizes, device=valid_loss.device)
-        batch_size = torch.sum(batch_sizes)
-        valid_loss_sum = torch.sum(valid_loss * batch_sizes)
-        valid_loss = valid_loss_sum / batch_size
-
-        # `on_validation_epoch_end`reports it as inf so a diverged trial scores worst instead of
-        # erroring out the whole hyperparameter search.
-        valid_loss_log = valid_loss.detach()
-        self.log(
-            "valid_loss",
-            valid_loss_log.item(),
-            batch_size=batch_size,
-            prog_bar=True,
-            on_epoch=True,
-        )
-        # Store the weighted loss sum and the window count so the epoch-end hook
-        # can combine batches and devices with count-weighting.
+        denominators = torch.stack(denominators)
+        denominator = denominators.sum()
+        valid_loss_sum = (torch.stack(valid_losses) * denominators).sum()
         self.validation_step_outputs.append(
-            torch.stack([valid_loss_sum.detach().float(), batch_size.float()])
+            torch.stack([valid_loss_sum.detach().float(), denominator.detach().float()])
         )
-        return valid_loss
+        return losses._divide_no_nan(valid_loss_sum, denominator)
 
     def predict_step(self, batch, batch_idx):
         if self.RECURRENT:
