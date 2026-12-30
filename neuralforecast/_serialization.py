@@ -951,18 +951,24 @@ def load_state_dict_exact(
     tensors: Dict[str, torch.Tensor],
     metadata: Dict[str, str],
 ) -> None:
-    """Apply `tensors`, allowing only recorded ties to be missing.
+    """Apply `tensors`, filling each recorded tie from the tensor it was saved as.
 
-    A truncated payload must not load as a partially-random model.
+    A truncated payload must not load as a partially-random model. Ties are
+    filled rather than left missing, so modules that shared a tensor when saved
+    but are separate now (e.g. per-layer activations) all get the saved value.
     """
     shared = json.loads(metadata.get("shared", "{}"))
-    expected_missing = {name for names in shared.values() for name in names}
+    tensors = dict(tensors)
+    for source, names in shared.items():
+        if source in tensors:
+            for name in names:
+                tensors.setdefault(name, tensors[source])
     incompatible = module.load_state_dict(tensors, strict=False)
     missing = set(incompatible.missing_keys)
-    if missing != expected_missing:
+    if missing:
         raise SerializationError(
             f"Checkpoint does not match the model. Missing keys "
-            f"{sorted(missing - expected_missing)}, unexpected keys "
+            f"{sorted(missing)}, unexpected keys "
             f"{sorted(incompatible.unexpected_keys)}."
         )
 

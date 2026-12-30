@@ -8,7 +8,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from ..common._base_model import BaseModel
-from ..common._modules import TransEncoder, TransEncoderLayer
+from ..common._modules import TransEncoder, TransEncoderLayer, _drop_legacy_buffer
 from ..losses.pytorch import MAE
 from .softs import DataEmbedding_inverted
 
@@ -16,7 +16,14 @@ from .softs import DataEmbedding_inverted
 class PositionalEmbedding(nn.Module):
     def __init__(self, d_series, max_len=5000):
         super(PositionalEmbedding, self).__init__()
-        self.register_buffer("position_embedding", torch.zeros(1, max_len, d_series))
+        self.register_buffer(
+            "position_embedding",
+            torch.zeros(1, max_len, d_series),
+            persistent=False,
+        )
+        self._register_load_state_dict_pre_hook(
+            _drop_legacy_buffer("position_embedding")
+        )
 
         position = torch.arange(0, max_len).unsqueeze(1).float()
         div_term = torch.exp(
@@ -133,7 +140,7 @@ class SOFTSSharp(BaseModel):
         step_size (int): Step size between each window of temporal data.
         scaler_type (str): Type of scaler for temporal inputs normalization.
         random_seed (int): Random seed for pytorch initializer and numpy generators.
-        drop_last_loader (bool): If True `TimeSeriesDataLoader` drops last non-full batch.
+        drop_last_loader (bool): If True `TimeSeriesDataLoader` drops last non-full training batch.
         alias (str): Optional custom name of the model.
 
     References:
@@ -270,7 +277,7 @@ class SOFTSSharp(BaseModel):
         dec_out = self.projection(enc_out).permute(0, 2, 1)[:, :, :N]
 
         # De-Normalization from Non-stationary Transformer
-        if self.use_norm:
+        if self.use_norm and self._keep_window_stats(means, stdev):
             dec_out = dec_out * (
                 stdev[:, 0, :]
                 .unsqueeze(1)
@@ -287,6 +294,6 @@ class SOFTSSharp(BaseModel):
         insample_y = windows_batch["insample_y"]
 
         y_pred = self.forecast(insample_y)
-        y_pred = y_pred.reshape(insample_y.shape[0], self.h, -1)
+        y_pred = self._group_outputs_by_series(y_pred, insample_y.shape[0])
 
         return y_pred

@@ -55,6 +55,22 @@ def masked_mean(x, mask, dim=-1, keepdim=True):
     return x_mean
 
 
+def _masked_min_max(x, mask, dim):
+    """Min and max of `x` along `dim` over valid, non-NaN points.
+
+    A column with no such points falls back to `x_min = 0` and `x_max = 1`,
+    so the min-max scalers shift by 0 and scale by 1, like the other scalers.
+    """
+    valid = mask.bool() & ~torch.isnan(x)
+    x_max = torch.where(valid, x, -torch.inf).amax(dim=dim, keepdim=True)
+    x_min = torch.where(valid, x, torch.inf).amin(dim=dim, keepdim=True)
+
+    empty = ~valid.any(dim=dim, keepdim=True)
+    x_max = torch.where(empty, torch.ones_like(x_max), x_max)
+    x_min = torch.where(empty, torch.zeros_like(x_min), x_min)
+    return x_min.type(x.dtype), x_max.type(x.dtype)
+
+
 def minmax_statistics(x, mask, eps=1e-6, dim=-1):
     r"""MinMax Scaler
 
@@ -70,25 +86,15 @@ def minmax_statistics(x, mask, eps=1e-6, dim=-1):
     Args:
         x (torch.Tensor): Input tensor.
         mask (torch.Tensor): Tensor bool, same dimension as `x`, indicates where `x` is valid and False
-            where `x` should be masked. Mask should not be all False in any column of
-            dimension dim to avoid NaNs from zero division.
+            where `x` should be masked. NaN values are ignored. A column of dimension
+            dim with no valid values falls back to x_min = 0 and x_range = 1.
         eps (float, optional): Small value to avoid division by zero. Defaults to 1e-6.
         dim (int, optional): Dimension over to compute min and max. Defaults to -1.
 
     Returns:
         torch.Tensor: Same shape as `x`, except scaled.
     """
-    mask = mask.clone()
-    mask[mask == 0] = torch.inf
-    mask[mask == 1] = 0
-    x_max = torch.max(
-        torch.nan_to_num(x - mask, nan=-torch.inf), dim=dim, keepdim=True
-    )[0]
-    x_min = torch.min(torch.nan_to_num(x + mask, nan=torch.inf), dim=dim, keepdim=True)[
-        0
-    ]
-    x_max = x_max.type(x.dtype)
-    x_min = x_min.type(x.dtype)
+    x_min, x_max = _masked_min_max(x, mask, dim)
 
     # x_range and prevent division by zero
     x_range = x_max - x_min
@@ -121,26 +127,15 @@ def minmax1_statistics(x, mask, eps=1e-6, dim=-1):
     Args:
         x (torch.Tensor): Input tensor.
         mask (torch.Tensor): Tensor bool, same dimension as `x`, indicates where `x` is valid and False
-            where `x` should be masked. Mask should not be all False in any column of
-            dimension dim to avoid NaNs from zero division.
+            where `x` should be masked. NaN values are ignored. A column of dimension
+            dim with no valid values falls back to x_min = 0 and x_range = 1.
         eps (float, optional): Small value to avoid division by zero. Defaults to 1e-6.
         dim (int, optional): Dimension over to compute min and max. Defaults to -1.
 
     Returns:
         torch.Tensor: Same shape as `x`, except scaled.
     """
-    # Mask values (set masked to -inf or +inf)
-    mask = mask.clone()
-    mask[mask == 0] = torch.inf
-    mask[mask == 1] = 0
-    x_max = torch.max(
-        torch.nan_to_num(x - mask, nan=-torch.inf), dim=dim, keepdim=True
-    )[0]
-    x_min = torch.min(torch.nan_to_num(x + mask, nan=torch.inf), dim=dim, keepdim=True)[
-        0
-    ]
-    x_max = x_max.type(x.dtype)
-    x_min = x_min.type(x.dtype)
+    x_min, x_max = _masked_min_max(x, mask, dim)
 
     # x_range and prevent division by zero
     x_range = x_max - x_min

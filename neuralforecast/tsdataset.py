@@ -63,14 +63,31 @@ class TimeSeriesLoader(DataLoader):
             return torch.stack(batch, 0, out=out)
 
         elif isinstance(elem, Mapping):
+            # Series are stored unpadded; left-pad to the longest series in
+            # this batch so a long series does not inflate every batch.
+            batch = list(batch)
+            width = max(d["temporal"].shape[-1] for d in batch)
+            if any(d["temporal"].shape[-1] != width for d in batch):
+                padded = []
+                for d in batch:
+                    t = d["temporal"]
+                    if t.shape[-1] != width:
+                        t = torch.nn.functional.pad(t, (width - t.shape[-1], 0))
+                    padded.append({**d, "temporal": t})
+                batch = padded
+            # Training windows depend on the dataset-wide length, see
+            # BaseModel._create_windows.
+            max_size = self.dataset.max_size
             if elem["static"] is None:
                 return dict(
+                    max_size=max_size,
                     temporal=self.collate_fn([d["temporal"] for d in batch]),
                     temporal_cols=elem["temporal_cols"],
                     y_idx=elem["y_idx"],
                 )
 
             return dict(
+                max_size=max_size,
                 static=self.collate_fn([d["static"] for d in batch]),
                 static_cols=elem["static_cols"],
                 temporal=self.collate_fn([d["temporal"] for d in batch]),
@@ -140,9 +157,10 @@ class BaseTimeSeriesDataset(Dataset):
         return data, temporal_cols
 
     @staticmethod
-    def _extract_static_features(static_df, id_col):
+    def _extract_static_features(static_df, id_col, sort=True):
         if static_df is not None:
-            static_df = ufp.sort(static_df, by=id_col)
+            if sort:
+                static_df = ufp.sort(static_df, by=id_col)
             static_cols = [col for col in static_df.columns if col != id_col]
             static = ufp.to_numpy(static_df[static_cols])
             static_cols = pd.Index(static_cols)
@@ -198,17 +216,10 @@ class TimeSeriesDataset(BaseTimeSeriesDataset):
 
     def __getitem__(self, idx):
         if isinstance(idx, int):
-            # Parse temporal data and pad its left
-
-            temporal_size = (len(self.temporal_cols), self.max_size)
-            ts = self.temporal[self.indptr[idx] : self.indptr[idx + 1], :]
-            if temporal_size == (ts.shape[1], ts.shape[0]):
-                temporal = ts.permute(1, 0)
-            else:
-                temporal = torch.zeros(
-                    size=(len(self.temporal_cols), self.max_size), dtype=torch.float32
-                )
-                temporal[: len(self.temporal_cols), -len(ts) :] = ts.permute(1, 0)
+            # Parse temporal data
+            # Padding to the batch's longest series happens in the loader
+            temporal = self.temporal[self.indptr[idx] : self.indptr[idx + 1]]
+            temporal = temporal.permute(1, 0)
 
             # Add static data if available
             static = None if self.static is None else self.static[idx, :]
@@ -260,15 +271,14 @@ class TimeSeriesDataset(BaseTimeSeriesDataset):
         # Protect consistency
         df = ufp.copy_if_pandas(df, deep=False)
 
-        # Add Nones to missing columns (without available_mask)
+        # Fill missing columns with NaN, or 1.0 for a missing available_mask
         temporal_cols = self.temporal_cols.copy()
         for col in temporal_cols:
             if col not in df.columns:
-                df = ufp.assign_columns(df, col, np.nan)
-            if col == "available_mask":
-                df = ufp.assign_columns(df, col, 1.0)
+                fill_value = 1.0 if col == "available_mask" else np.nan
+                df = ufp.assign_columns(df, col, fill_value)
 
-        # Sort columns to match self.temporal_cols (without available_mask)
+        # Sort columns to match self.temporal_cols
         df = df[[id_col, time_col] + temporal_cols.tolist()]
 
         # Process future_df
@@ -382,15 +392,44 @@ class TimeSeriesDataset(BaseTimeSeriesDataset):
         )
 
     @staticmethod
-    def from_df(df, static_df=None, id_col="unique_id", time_col="ds", target_col="y"):
-        # TODO: protect on equality of static_df + df indexes
-        # Define indices if not given and then extract static features
-        static, static_cols = TimeSeriesDataset._extract_static_features(
-            static_df, id_col
-        )
+    def _align_static_df(static_df, ids, id_col):
+        """Return one row of `static_df` per series, in the order of `ids`.
 
+        Static features are looked up by series position, so rows are matched to
+        series by id rather than by sorting both sides.
+        """
+        static_ids = pd.Index(static_df[id_col].to_list())
+        series_ids = pd.Index(ids.to_list())
+        in_df = np.flatnonzero(static_ids.isin(series_ids))
+        static_ids = static_ids[in_df]
+        duplicated = static_ids[static_ids.duplicated()].unique().to_list()
+        if not duplicated:
+            rows = static_ids.get_indexer(series_ids)
+            missing = series_ids[rows == -1].to_list()
+        else:
+            missing = series_ids[~series_ids.isin(static_ids)].to_list()
+        if duplicated or missing:
+            details = []
+            if missing:
+                details.append(f"missing: {missing[:5]}")
+            if duplicated:
+                details.append(f"duplicated: {duplicated[:5]}")
+            raise ValueError(
+                "`static_df` must have exactly one row for each series in `df` "
+                f"({'; '.join(details)}). The id column must have the same type "
+                "in `df` and `static_df`."
+            )
+        return ufp.take_rows(static_df, in_df[rows])
+
+    @staticmethod
+    def from_df(df, static_df=None, id_col="unique_id", time_col="ds", target_col="y"):
         ids, times, data, indptr, sort_idxs = ufp.process_df(
             df, id_col, time_col, target_col
+        )
+        if static_df is not None:
+            static_df = TimeSeriesDataset._align_static_df(static_df, ids, id_col)
+        static, static_cols = TimeSeriesDataset._extract_static_features(
+            static_df, id_col, sort=False
         )
         # processor sets y as the first column
         temporal_cols = pd.Index(
@@ -459,6 +498,8 @@ class LocalFilesTimeSeriesDataset(BaseTimeSeriesDataset):
         y_idx (int): Index of target variable.
         static (Optional): Static features array.
         static_cols (Optional): Column names for static features.
+        series_files (Optional): For each series, its files sorted by time. Read from
+            the metadata of the files in `files_ds` when not given.
     """
 
     def __init__(
@@ -475,6 +516,7 @@ class LocalFilesTimeSeriesDataset(BaseTimeSeriesDataset):
         y_idx: int,
         static=None,
         static_cols=None,
+        series_files=None,
     ):
         super().__init__(
             temporal_cols=temporal_cols,
@@ -485,6 +527,14 @@ class LocalFilesTimeSeriesDataset(BaseTimeSeriesDataset):
             static_cols=static_cols,
         )
         self.files_ds = files_ds
+        # Files of each series, sorted by time. Rebuilt from the metadata when a
+        # saved dataset is loaded.
+        if series_files is None:
+            series_files = [
+                self._sort_files(series_dir, self._read_bounds(series_dir, time_col))
+                for series_dir in files_ds
+            ]
+        self.series_files = series_files
         self.id_col = id_col
         self.time_col = time_col
         self.target_col = target_col
@@ -493,24 +543,61 @@ class LocalFilesTimeSeriesDataset(BaseTimeSeriesDataset):
         self.indices = indices
         self.n_groups = len(files_ds)
 
+    @staticmethod
+    def _file_bounds(meta, time_col):
+        rg = meta.row_group(0)
+        pos = [rg.column(i).path_in_schema for i in range(rg.num_columns)].index(
+            time_col
+        )
+        stats = [
+            meta.row_group(i).column(pos).statistics for i in range(meta.num_row_groups)
+        ]
+        return min(s.min for s in stats), max(s.max for s in stats)
+
+    @staticmethod
+    def _read_bounds(series_dir, time_col):
+        """Map each parquet file of one series to its (min, max) time."""
+        import pyarrow.parquet as pq
+
+        return {
+            str(file): LocalFilesTimeSeriesDataset._file_bounds(
+                pq.read_metadata(file), time_col
+            )
+            for file in Path(series_dir).glob("*.parquet")
+        }
+
+    @staticmethod
+    def _sort_files(series_dir, bounds):
+        """Sort the files of one series by time. `bounds` maps file -> (min, max)."""
+        if not bounds:
+            raise ValueError(f"No parquet files found in {series_dir}.")
+        files = sorted(bounds, key=lambda f: bounds[f][0])
+        for prev, cur in zip(files, files[1:]):
+            if bounds[cur][0] <= bounds[prev][1]:
+                raise ValueError(
+                    f"Files of the same series overlap in time: {cur} starts at "
+                    f"{bounds[cur][0]}, but {prev} ends at {bounds[prev][1]}."
+                )
+        return files
+
     def __getitem__(self, idx):
         if not isinstance(idx, int):
             raise ValueError(f"idx must be int, got {type(idx)}")
 
+        import pyarrow.parquet as pq
+
         temporal_cols = self.temporal_cols.copy()
-        data = pd.read_parquet(
-            self.files_ds[idx], columns=temporal_cols.tolist()
-        ).to_numpy()
+        data = (
+            pq.read_table(self.series_files[idx], columns=temporal_cols.tolist())
+            .to_pandas()
+            .to_numpy()
+        )
         data, temporal_cols = TimeSeriesDataset._ensure_available_mask(
             data, temporal_cols
         )
         data = self._as_torch_copy(data)
 
-        # Pad the temporal data to the left
-        temporal = torch.zeros(
-            size=(len(temporal_cols), self.max_size), dtype=torch.float32
-        )
-        temporal[: len(temporal_cols), -len(data) :] = data.permute(1, 0)
+        temporal = data.permute(1, 0)
 
         # Add static data if available
         static = None if self.static is None else self.static[idx, :]
@@ -563,6 +650,7 @@ class LocalFilesTimeSeriesDataset(BaseTimeSeriesDataset):
         min_size = float("inf")
         last_times = []
         ids = []
+        series_files = []
         expected_temporal = {target_col, *exogs}
         available_mask_seen = True
 
@@ -572,23 +660,15 @@ class LocalFilesTimeSeriesDataset(BaseTimeSeriesDataset):
                 raise ValueError(f"paths must be directories, {dir} is not.")
             uid = dir_path.name.split("=")[-1]
             total_rows = 0
-            last_time = None
+            bounds = {}
             for file in dir_path.glob("*.parquet"):
                 meta = pa.parquet.read_metadata(file)
                 rg = meta.row_group(0)
                 col2pos = {
                     rg.column(i).path_in_schema: i for i in range(rg.num_columns)
                 }
-
-                last_time_file = (
-                    meta.row_group(meta.num_row_groups - 1)
-                    .column(col2pos[time_col])
-                    .statistics.max
-                )
-                last_time = (
-                    max(last_time, last_time_file)
-                    if last_time is not None
-                    else last_time_file
+                bounds[str(file)] = LocalFilesTimeSeriesDataset._file_bounds(
+                    meta, time_col
                 )
                 total_rows += sum(
                     meta.row_group(i).num_rows for i in range(meta.num_row_groups)
@@ -611,10 +691,13 @@ class LocalFilesTimeSeriesDataset(BaseTimeSeriesDataset):
                 else:
                     expected_temporal.add("available_mask")
 
+            series_files.append(
+                LocalFilesTimeSeriesDataset._sort_files(dir_path, bounds)
+            )
             max_size = max(total_rows, max_size)
             min_size = min(total_rows, min_size)
             ids.append(uid)
-            last_times.append(last_time)
+            last_times.append(max(end for _, end in bounds.values()))
 
         last_times = pd.Index(last_times, name=time_col)
         ids = pd.Series(ids, name=id_col)
@@ -636,6 +719,7 @@ class LocalFilesTimeSeriesDataset(BaseTimeSeriesDataset):
             y_idx=0,
             static=static,
             static_cols=static_cols,
+            series_files=series_files,
         )
         return dataset
 
@@ -647,9 +731,10 @@ class TimeSeriesDataModule(pl.LightningDataModule):
         dataset (BaseTimeSeriesDataset): Time series dataset.
         batch_size (int, optional): Batch size for training. Defaults to 32.
         valid_batch_size (int, optional): Batch size for validation. Defaults to 1024.
-        drop_last (bool, optional): Whether to drop the last incomplete batch. Defaults to False.
+        drop_last (bool, optional): Whether to drop the last incomplete training batch. Defaults to False.
         shuffle_train (bool, optional): Whether to shuffle training data. Defaults to True.
-        **dataloaders_kwargs: Additional keyword arguments for data loaders.
+        **dataloaders_kwargs: Additional keyword arguments for data loaders. Training
+            and validation keep workers across epochs by default when num_workers > 0.
     """
 
     def __init__(
@@ -669,13 +754,20 @@ class TimeSeriesDataModule(pl.LightningDataModule):
         self.shuffle_train = shuffle_train
         self.dataloaders_kwargs = dataloaders_kwargs
 
+    @property
+    def _fit_dataloader_kwargs(self):
+        return {
+            "persistent_workers": self.dataloaders_kwargs.get("num_workers", 0) > 0,
+            **self.dataloaders_kwargs,
+        }
+
     def train_dataloader(self):
         loader = TimeSeriesLoader(
             self.dataset,
             batch_size=self.batch_size,
             shuffle=self.shuffle_train,
             drop_last=self.drop_last,
-            **self.dataloaders_kwargs
+            **self._fit_dataloader_kwargs
         )
         return loader
 
@@ -684,8 +776,7 @@ class TimeSeriesDataModule(pl.LightningDataModule):
             self.dataset,
             batch_size=self.valid_batch_size,
             shuffle=False,
-            drop_last=self.drop_last,
-            **self.dataloaders_kwargs
+            **self._fit_dataloader_kwargs
         )
         return loader
 
@@ -697,6 +788,67 @@ class TimeSeriesDataModule(pl.LightningDataModule):
             **self.dataloaders_kwargs
         )
         return loader
+
+
+class _FullPanelLoader(TimeSeriesLoader):
+    """Collate the full panel once per fit, then index it in sampler order."""
+
+    def __init__(self, dataset, device, **kwargs):
+        super().__init__(dataset, **kwargs)
+        self._device = device
+        self._panel = None
+
+    def __iter__(self):
+        # Creating the iterator and drawing from the sampler consume the same
+        # RNG as the ordinary loader, so the series order matches it each epoch.
+        super().__iter__()
+        if self._panel is None:
+            items = [self.dataset[i] for i in range(len(self.dataset))]
+            panel = self._collate_fn(items)
+            self._panel = {
+                key: value.to(self._device) if torch.is_tensor(value) else value
+                for key, value in panel.items()
+            }
+        for indices in self.batch_sampler:
+            # Indexing copies, so in-place batch changes leave the cache intact.
+            idx = torch.as_tensor(indices, device=self._device)
+            yield {
+                key: value[idx] if torch.is_tensor(value) else value
+                for key, value in self._panel.items()
+            }
+
+
+class _MultivariateTimeSeriesDataModule(TimeSeriesDataModule):
+    def train_dataloader(self):
+        # Only a complete in-memory panel repeats every step. Keep custom
+        # datasets, samplers and worker settings on the normal path.
+        if (
+            type(self.dataset) is not TimeSeriesDataset
+            or self.dataloaders_kwargs
+            or not 0 < len(self.dataset) <= self.batch_size
+            or (self.drop_last and self.batch_size != len(self.dataset))
+        ):
+            return super().train_dataloader()
+        return _FullPanelLoader(
+            self.dataset,
+            device=self.trainer.strategy.root_device,
+            batch_size=self.batch_size,
+            shuffle=self.shuffle_train,
+            drop_last=self.drop_last,
+            **self._fit_dataloader_kwargs,
+        )
+
+    def _release_panel(self):
+        # Lightning can retain the loader through a reference cycle after fit.
+        loader = self.trainer.train_dataloader
+        if isinstance(loader, _FullPanelLoader):
+            loader._panel = None
+
+    def teardown(self, stage):
+        self._release_panel()
+
+    def on_exception(self, exception):
+        self._release_panel()
 
 
 class _DistributedTimeSeriesDataModule(TimeSeriesDataModule):

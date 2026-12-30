@@ -1,4 +1,5 @@
 import logging
+import os
 import warnings
 from unittest.mock import patch
 
@@ -173,6 +174,101 @@ def test_ray_gpus_default_is_single_gpu_per_trial(setup_config):
                 ray_options=RayOptions(gpus=2),
             )
         assert multi.gpus == 2
+
+
+def test_ray_cpus_and_reuse_actors_defaults(setup_config):
+    # One cpu per trial lets Ray run trials in parallel, and reusing actors
+    # avoids starting a new worker (and importing torch again) for every trial.
+    opts = RayOptions(gpus=0)
+    auto = BaseAuto(
+        h=12,
+        loss=MAE(),
+        valid_loss=MSE(),
+        cls_model=MLP,
+        config=setup_config,
+        num_samples=1,
+        ray_options=opts,
+    )
+    assert auto.cpus == 1
+    assert auto.ray_options.reuse_actors is True
+    assert opts.cpus is None and opts.reuse_actors is None
+
+    explicit = BaseAuto(
+        h=12,
+        loss=MAE(),
+        valid_loss=MSE(),
+        cls_model=MLP,
+        config=setup_config,
+        num_samples=1,
+        ray_options=RayOptions(cpus=4, gpus=0, reuse_actors=False),
+    )
+    assert explicit.cpus == 4
+    assert explicit.ray_options.reuse_actors is False
+
+
+def test_optuna_default_ray_options_do_not_warn():
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        BaseAuto(
+            h=12,
+            loss=MAE(),
+            valid_loss=MSE(),
+            cls_model=MLP,
+            config=config_f,
+            search_alg=optuna.samplers.RandomSampler(seed=0),
+            num_samples=1,
+            backend="optuna",
+        )
+    assert not [w for w in caught if "ray_options" in str(w.message)]
+
+
+def test_ray_reuse_actors_reaches_tune_config(setup_module):
+    dataset, _, _ = setup_module
+    with patch.object(tune, "TuneConfig", wraps=tune.TuneConfig) as tune_config:
+        auto = BaseAuto(
+            h=12,
+            loss=MAE(),
+            valid_loss=MSE(),
+            cls_model=MLP,
+            config={"input_size": 12, "max_steps": 1, "val_check_steps": 1},
+            num_samples=1,
+            ray_options=RayOptions(gpus=0, reuse_actors=False),
+        )
+        auto.fit(dataset=dataset)
+    assert tune_config.call_args.kwargs["reuse_actors"] is False
+
+
+def test_ray_resource_changing_scheduler_runs_without_actor_reuse(setup_module):
+    # Ray raises inside tuner.fit() if this scheduler meets reuse_actors=True.
+    from ray.tune.schedulers import ResourceChangingScheduler
+
+    dataset, _, _ = setup_module
+    auto = BaseAuto(
+        h=12,
+        loss=MAE(),
+        valid_loss=MSE(),
+        cls_model=MLP,
+        config={"input_size": 12, "max_steps": 1, "val_check_steps": 1},
+        num_samples=1,
+        ray_options=RayOptions(scheduler=ResourceChangingScheduler(), gpus=0),
+    )
+    assert auto.ray_options.reuse_actors is False
+    auto.fit(dataset=dataset)
+
+
+def test_ray_workers_do_not_rerun_uv_run():
+    # conftest.py must set the variable before anything imports Ray, because
+    # Ray reads it once at import time (#1680). A caller's explicit value wins.
+    from ray._private import ray_constants
+
+    key = "RAY_ENABLE_UV_RUN_RUNTIME_ENV"
+    assert key in os.environ
+    assert ray_constants.RAY_ENABLE_UV_RUN_RUNTIME_ENV is ray_constants.env_bool(
+        key, True
+    )
+    if os.environ[key] == "0":
+        assert ray_constants.RAY_ENABLE_UV_RUN_RUNTIME_ENV is False
+
 
 def test_validation_default(setup_config):
     auto = BaseAuto(
@@ -521,3 +617,94 @@ def test_optuna_time_budget(setup_module):
     assert isinstance(auto.results, optuna.Study)
     y_hat = auto.predict(dataset=dataset)
     assert y_hat.shape[0] > 0
+
+
+def _translated_distributions(space):
+    to_optuna = BaseAuto._ray_config_to_optuna(space)
+    study = optuna.create_study(sampler=optuna.samplers.RandomSampler(seed=0))
+
+    def objective(trial):
+        to_optuna(trial)
+        return 0.0
+
+    study.optimize(objective, n_trials=1)
+    return study.trials[0].distributions
+
+
+@pytest.mark.parametrize(
+    "domain, expected",
+    [
+        # randint and lograndint exclude upper, optuna's suggest_int includes high
+        (tune.randint(1, 3), optuna.distributions.IntDistribution(1, 2)),
+        (
+            tune.lograndint(16, 256),
+            optuna.distributions.IntDistribution(16, 255, log=True),
+        ),
+        # qrandint includes upper and only samples multiples of q
+        (tune.qrandint(8, 64, 8), optuna.distributions.IntDistribution(8, 64, step=8)),
+        (tune.qrandint(1, 30, 8), optuna.distributions.IntDistribution(8, 24, step=8)),
+        (tune.qrandint(1, 3), optuna.distributions.IntDistribution(1, 3)),
+    ],
+)
+def test_optuna_config_translates_integer_spaces(domain, expected):
+    distributions = _translated_distributions({"param": domain})
+    assert distributions["param"] == expected
+
+
+def test_optuna_config_rejects_quantized_log_integers():
+    to_optuna = BaseAuto._ray_config_to_optuna({"param": tune.qlograndint(8, 64, 8)})
+    study = optuna.create_study()
+    with pytest.raises(ValueError, match="qlograndint"):
+        study.optimize(to_optuna, n_trials=1)
+
+
+def test_optuna_config_rejects_unsupported_quantized_floats():
+    to_optuna = BaseAuto._ray_config_to_optuna({"param": tune.qrandn(0, 1, 0.5)})
+    study = optuna.create_study()
+    with pytest.raises(ValueError, match="quantized _Normal floats"):
+        study.optimize(to_optuna, n_trials=1)
+
+
+def _auto_classes():
+    import neuralforecast.auto as auto
+
+    return [
+        cls
+        for name, cls in vars(auto).items()
+        if name.startswith("Auto")
+        and isinstance(cls, type)
+        and issubclass(cls, BaseAuto)
+        and hasattr(cls, "default_config")
+    ]
+
+
+@pytest.mark.parametrize("cls", _auto_classes(), ids=lambda cls: cls.__name__)
+def test_optuna_default_configs_sample_integers_within_ray_domain(cls):
+    h, n_series = 12, 2
+    ray_config = cls.get_default_config(h=h, backend="ray", n_series=n_series)
+    to_optuna = cls.get_default_config(h=h, backend="optuna", n_series=n_series)
+    integer_domains = {
+        k: v for k, v in ray_config.items() if isinstance(v, tune.search.sample.Integer)
+    }
+
+    def objective(trial):
+        config = to_optuna(trial)
+        for k, domain in integer_domains.items():
+            value = config[k]
+            assert type(value) is int, (k, value)
+            if isinstance(domain.get_sampler(), tune.search.sample.Quantized):
+                assert domain.lower <= value <= domain.upper, (k, value)
+            else:
+                assert domain.lower <= value < domain.upper, (k, value)
+        return 0.0
+
+    study = optuna.create_study(sampler=optuna.samplers.RandomSampler(seed=0))
+    study.optimize(objective, n_trials=20)
+
+
+def test_optuna_config_warns_when_dropping_float_log_quantization():
+    space = {"param": tune.qloguniform(1e-4, 1e-1, 5e-5)}
+    to_optuna = BaseAuto._ray_config_to_optuna(space)
+    study = optuna.create_study()
+    with pytest.warns(UserWarning, match="quantization"):
+        study.optimize(lambda trial: to_optuna(trial)["param"], n_trials=1)

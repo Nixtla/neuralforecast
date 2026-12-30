@@ -3,6 +3,9 @@ import copy
 import os
 import numpy as np
 
+# Keep Ray from launching each worker through `uv run` again (#1680)
+os.environ.setdefault("RAY_ENABLE_UV_RUN_RUNTIME_ENV", "0")
+
 # Critical: Set these environment variables BEFORE PyTorch is imported
 os.environ["PYTORCH_ENABLE_MPS_FALLBACK"] = "1"
 os.environ["PYTORCH_MPS_HIGH_WATERMARK_RATIO"] = "0.0"  # Removes MPS memory ceiling
