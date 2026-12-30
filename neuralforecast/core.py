@@ -1613,12 +1613,9 @@ class NeuralForecast:
             level_=level_,
             has_level=has_level,
             h=h,
+            scalers_indptr=np.append(0, np.full(len(uids), h).cumsum()),
             **data_kwargs,
         )
-
-        if self.scalers_:
-            indptr = np.append(0, np.full(len(uids), h).cumsum())
-            fcsts = self._scalers_target_inverse_transform(fcsts, indptr)
 
         # Declare predictions pd.DataFrame
         if isinstance(fcsts_df, pl_DataFrame):
@@ -1809,6 +1806,9 @@ class NeuralForecast:
             random_seed=seed,
             **data_kwargs,
         )  # (n_series * H, 1)
+        # The conformity scores are in the original scale of the target
+        indptr = np.append(0, np.full(n_series, h).cumsum())
+        point_fcsts = self._scalers_target_inverse_transform(point_fcsts, indptr)
 
         # Build quantile grid from conformal scores
         model_name = repr(model)
@@ -2048,8 +2048,9 @@ class NeuralForecast:
                 model.set_test_size(old_test_size)
 
             # samples is numpy (n_series, n_paths, H)
-            # Apply NF-level scaler inverse transform
-            if self.scalers_:
+            # Apply NF-level scaler inverse transform (the conformal samples
+            # are already in the original scale)
+            if self.scalers_ and not is_point_loss:
                 indptr = np.append(0, np.full(n_series, h).cumsum())
                 # Reshape (n_series, n_paths, H) → (n_series*H, n_paths) for
                 # a single call instead of looping over n_paths
@@ -3322,21 +3323,29 @@ class NeuralForecast:
         *,
         n_series,
         prediction_intervals=None,
+        scalers_indptr=None,
         **predict_kwargs,
     ):
         has_level = level is not None
+
+        def predict_unscaled(**kwargs):
+            forecasts = model.predict(**kwargs, **predict_kwargs)
+            if scalers_indptr is None:
+                return forecasts
+            # Undo the local scaling here, before the conformity scores are
+            # added, since those are in the original scale of the target.
+            return self._scalers_target_inverse_transform(forecasts, scalers_indptr)
+
         if quantiles is not None and isinstance(model.loss, (IQLoss, HuberIQLoss)):
             # Implicit quantile models predict one level per forward pass.
-            forecasts = [
-                model.predict(quantiles=[q], **predict_kwargs) for q in quantiles
-            ]
+            forecasts = [predict_unscaled(quantiles=[q]) for q in quantiles]
             cols = [self._get_column_name(model_name, q, has_level) for q in quantiles]
             forecasts = np.concatenate(forecasts, axis=-1)
             return uncross_quantiles(forecasts, quantiles), cols
 
         update_quantile = getattr(model.loss, "update_quantile", None)
         if quantiles is not None and callable(update_quantile):
-            forecasts = model.predict(quantiles=quantiles, **predict_kwargs)
+            forecasts = predict_unscaled(quantiles=quantiles)
             cols = [model_name] + [
                 self._get_column_name(model_name, q, has_level) for q in quantiles
             ]
@@ -3352,7 +3361,7 @@ class NeuralForecast:
                     " You then must set `prediction_intervals` during fit to use "
                     "level or quantiles during predict."
                 )
-            forecasts = model.predict(quantiles=quantiles, **predict_kwargs)
+            forecasts = predict_unscaled(quantiles=quantiles)
             interval_method = get_prediction_interval_method(
                 prediction_intervals.method
             )
@@ -3368,7 +3377,7 @@ class NeuralForecast:
             )
             return forecasts, [model_name] + cols
 
-        return model.predict(**predict_kwargs), [
+        return predict_unscaled(), [
             model_name + name for name in model.loss.output_names
         ]
 

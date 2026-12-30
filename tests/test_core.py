@@ -76,6 +76,7 @@ from neuralforecast.utils import (
     AirPassengersPanel,
     AirPassengersStatic,
     generate_series,
+    get_prediction_interval_method,
 )
 
 from .test_helpers import assert_equal_dfs, get_expected_size
@@ -333,6 +334,32 @@ def test_fit_with_prediction_intervals_keeps_full_history_scaling():
     y = df.groupby("unique_id", observed=True).y
     expected = np.concatenate([(g - g.mean()) / g.std(ddof=0) for _, g in y])
     np.testing.assert_allclose(scaled, expected, atol=1e-5)
+
+
+@pytest.mark.parametrize("method", ["conformal_distribution", "conformal_error"])
+@pytest.mark.parametrize("scaler", ["standard", "boxcox"])
+def test_conformal_intervals_with_local_scaler(scaler, method):
+    # The conformity scores are in the units of the target, not the scaled ones.
+    df = generate_series(2, min_length=40, max_length=40, equal_ends=True)
+    df["y"] = 100 * df["y"] + 50
+    model = MLP(
+        h=3, input_size=6, max_steps=1, accelerator="cpu",
+        enable_progress_bar=False, logger=False,
+    )
+    nf = NeuralForecast(models=[model], freq="D", local_scaler_type=scaler)
+    nf.fit(df, prediction_intervals=PredictionIntervals(n_windows=3, method=method))
+    preds = nf.predict(level=[80])
+    expected, cols = get_prediction_interval_method(method)(
+        preds[["MLP"]].to_numpy(), nf._cs_df, model="MLP", cs_n_windows=3,
+        n_series=2, horizon=3, level=[80],
+    )
+    np.testing.assert_allclose(preds[["MLP", *cols]], expected, rtol=1e-4)
+
+    # the paths of a point-loss model stay inside its conformal quantiles
+    paths = nf.simulate(n_paths=20, quantiles=[0.1, 0.9], seed=0)["MLP"]
+    paths = paths.to_numpy().reshape(20, -1)
+    assert (paths >= expected[:, 1] - 1e-2).all()
+    assert (paths <= expected[:, 2] + 1e-2).all()
 
 
 # test cross_validation with refit
