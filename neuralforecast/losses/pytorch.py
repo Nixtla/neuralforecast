@@ -2433,7 +2433,7 @@ class GMM(_BaseLoss):
     ```
 
     Args:
-        n_components (int, optional): The number of mixture components. Defaults to 10.
+        n_components (int, optional): The number of mixture components. Defaults to 1.
         level (float list, optional): Confidence levels for prediction intervals. Defaults to [80, 90].
         quantiles (float list, optional): Alternative to level list, target quantiles. Defaults to None.
         return_params (bool, optional): Whether or not return the Distribution parameters. Defaults to False.
@@ -2653,7 +2653,7 @@ class NBMM(_BaseLoss):
     ```
 
     Args:
-        n_components (int, optional): The number of mixture components. Defaults to 10.
+        n_components (int, optional): The number of mixture components. Defaults to 1.
         level (float list, optional): Confidence levels for prediction intervals. Defaults to [80, 90].
         quantiles (float list, optional): Alternative to level list, target quantiles. Defaults to None.
         return_params (bool, optional): Whether or not return the Distribution parameters. Defaults to False.
