@@ -560,6 +560,25 @@ class TestSimulation:
             assert not np.any(np.isnan(result[col].values))
             assert not np.any(np.isinf(result[col].values))
 
+    def test_conformal_scores_of_models_with_the_same_name(self):
+        """Every point-loss model samples from its own conformity scores."""
+        from neuralforecast import NeuralForecast
+        from neuralforecast.models import MLP
+        from neuralforecast.utils import AirPassengersDF, PredictionIntervals
+
+        kwargs = dict(
+            h=12, input_size=24, accelerator="cpu", enable_progress_bar=False, logger=False
+        )
+        models = [MLP(max_steps=1, **kwargs), MLP(max_steps=50, **kwargs)]
+        nf = NeuralForecast(models=models, freq="MS")
+        nf.fit(AirPassengersDF, prediction_intervals=PredictionIntervals(n_windows=3))
+        preds = nf.predict(quantiles=[0.1, 0.9])
+        sims = nf.simulate(n_paths=50, quantiles=[0.1, 0.9], seed=0)
+        for name in ("MLP", "MLP1"):
+            paths = sims[name].to_numpy().reshape(50, -1)
+            assert (paths >= preds[f"{name}-ql0.1"].to_numpy() - 1e-2).all()
+            assert (paths <= preds[f"{name}-ql0.9"].to_numpy() + 1e-2).all()
+
     def test_mae_without_conformal_raises(self):
         """MAE model WITHOUT conformal intervals should raise on simulate."""
         from neuralforecast import NeuralForecast

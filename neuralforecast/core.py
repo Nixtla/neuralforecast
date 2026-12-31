@@ -1782,6 +1782,7 @@ class NeuralForecast:
     def _simulate_conformal(
         self,
         model,
+        model_name,
         dataset,
         n_series,
         h,
@@ -1811,7 +1812,6 @@ class NeuralForecast:
         )  # (n_series * H, 1)
 
         # Build quantile grid from conformal scores
-        model_name = repr(model)
         prediction_interval_method = get_prediction_interval_method(
             self.prediction_intervals.method
         )
@@ -2026,6 +2026,7 @@ class NeuralForecast:
                         )
                     samples = self._simulate_conformal(
                         model=model,
+                        model_name=model_name,
                         dataset=full_dataset,
                         n_series=n_series,
                         h=h,
