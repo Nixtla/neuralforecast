@@ -439,6 +439,7 @@ class KAN(BaseModel):
                     scale_noise=self.scale_noise,
                     scale_base=self.scale_base,
                     scale_spline=self.scale_spline,
+                    enable_standalone_scale_spline=self.enable_standalone_scale_spline,
                     base_activation=self.base_activation,
                     grid_eps=self.grid_eps,
                     grid_range=self.grid_range,
