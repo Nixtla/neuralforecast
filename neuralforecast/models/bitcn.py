@@ -342,7 +342,8 @@ class BiTCN(BaseModel):
             self.lin_hist(x)
         )  #   [B, L, 1 + X + S + F] -> [B, L, hidden_size]
         x = x.permute(0, 2, 1)  #   [B, L, hidden_size] -> [B, hidden_size, L]
-        _, x = self.net_bwd((x, 0))  #   [B, hidden_size, L] -> [B, hidden_size, L]
+        if self.n_layers_bwd > 0:
+            _, x = self.net_bwd((x, 0))  #   [B, hidden_size, L] -> [B, hidden_size, L]
 
         # Concatenate with future exogenous for seq_len
         if self.futr_exog_size > 0:
