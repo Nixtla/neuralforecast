@@ -505,6 +505,63 @@ def _restore_scalers(method):
     return wrapper
 
 
+def _named_parameters(model):
+    # HINT wraps a model and isn't a module itself
+    if not isinstance(model, torch.nn.Module):
+        return {}
+    return dict(model.named_parameters())
+
+
+def _rebuild_model(model):
+    """Build a new, untrained model from the hyperparameters of `model`."""
+    return type(model)(**deepcopy(dict(model.hparams)))
+
+
+def _model_to_template(model):
+    """Copy `model` without its weights if they can be recreated exactly.
+
+    The weights of an untrained model depend only on its hyperparameters, which
+    include the seed, so they don't have to be stored. A model whose weights can't
+    be recreated (e.g. it was already trained) is returned unchanged.
+    """
+    params = _named_parameters(model)
+    if not params:  # e.g. Auto* models, which have no weights before `fit`
+        return model
+    try:
+        rebuilt = _named_parameters(_rebuild_model(model))
+        reproducible = params.keys() == rebuilt.keys() and all(
+            torch.equal(param, rebuilt[name]) for name, param in params.items()
+        )
+    except Exception:
+        reproducible = False
+    if not reproducible:
+        return model
+    # Copy the hyperparameters first: they are needed to rebuild the model and can
+    # share parameters with it (e.g. those of a distribution loss).
+    memo: Dict[int, Any] = {}
+    deepcopy(dict(model.hparams), memo)
+    # `memo` makes deepcopy use the empty parameters instead of copying the weights
+    for param in params.values():
+        if id(param) not in memo:
+            memo[id(param)] = torch.nn.Parameter(
+                param.detach().to("meta"), requires_grad=param.requires_grad
+            )
+    return deepcopy(model, memo)
+
+
+def _model_from_template(template):
+    """Create an independent model from the output of `_model_to_template`."""
+    params = _named_parameters(template)
+    if not any(param.is_meta for param in params.values()):
+        return deepcopy(template)
+    rebuilt = _named_parameters(_rebuild_model(template))
+    memo = {
+        id(param): rebuilt[name].requires_grad_(param.requires_grad)
+        for name, param in params.items()
+    }
+    return deepcopy(template, memo)
+
+
 class NeuralForecast:
     models: List[Any]
 
@@ -557,7 +614,7 @@ class NeuralForecast:
                 )
 
         self.h = models[0].h
-        self.models_init = models
+        self._model_templates = [_model_to_template(model) for model in models]
         self.freq = freq
         if local_scaler_type is not None and local_scaler_type not in _type2scaler:
             raise ValueError(f"scaler_type must be one of {_type2scaler.keys()}")
@@ -2340,8 +2397,13 @@ class NeuralForecast:
 
         return fcsts_df, explanations
 
+    @property
+    def models_init(self):
+        """New copies of the models as they were given at initialization."""
+        return [_model_from_template(template) for template in self._model_templates]
+
     def _reset_models(self):
-        self.models = [deepcopy(model) for model in self.models_init]
+        self.models = self.models_init
         if self._fitted:
             warnings.warn(
                 "Deleting previously fitted models because `use_init_models=True` "

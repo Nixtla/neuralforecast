@@ -1003,6 +1003,67 @@ def test_inplace_model_fitting(setup_airplane_data):
         "models stored trajectories should not be empty"
     )
 
+
+@pytest.mark.parametrize("model_cls", [NHITS, LSTM, TCN, PatchTST])
+def test_init_models_weights_are_not_stored(setup_airplane_data, model_cls):
+    AirPassengersPanel_train, _ = setup_airplane_data
+    model = model_cls(h=12, input_size=24, max_steps=1)
+    initial = deepcopy(model.state_dict())
+    nf = NeuralForecast(models=[model], freq="M")
+    assert all(p.is_meta for t in nf._model_templates for p in t.parameters())
+
+    nf.fit(AirPassengersPanel_train)
+    fitted = nf.models[0].state_dict()
+    assert any(not torch.equal(fitted[k], v) for k, v in initial.items())
+
+    nf._reset_models()
+    restored = nf.models[0].state_dict()
+    assert restored.keys() == initial.keys()
+    for name, weights in initial.items():
+        torch.testing.assert_close(restored[name], weights, rtol=0, atol=0)
+    nf.fit(AirPassengersPanel_train)
+    nf.predict()
+
+
+def test_init_models_keep_weights_that_cannot_be_recreated():
+    model = NHITS(h=12, input_size=24, max_steps=1)
+    with torch.no_grad():
+        for param in model.parameters():
+            param.add_(1.0)
+    expected = deepcopy(model.state_dict())
+    nf = NeuralForecast(models=[model], freq="M")
+    nf._reset_models()
+    for name, weights in nf.models[0].state_dict().items():
+        torch.testing.assert_close(weights, expected[name], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("distribution", ["Normal", "StudentT"])
+def test_init_models_with_distribution_loss(setup_airplane_data, distribution):
+    AirPassengersPanel_train, _ = setup_airplane_data
+    loss = DistributionLoss(distribution, level=[80])
+    nf = NeuralForecast(
+        models=[NHITS(h=12, input_size=24, max_steps=1, loss=loss)], freq="M"
+    )
+    initial = deepcopy(nf.models[0].state_dict())
+    nf.fit(AirPassengersPanel_train)
+    nf.fit(AirPassengersPanel_train, use_init_models=True)
+    nf._reset_models()
+    for name, weights in nf.models[0].state_dict().items():
+        torch.testing.assert_close(weights, initial[name], rtol=0, atol=0)
+
+
+def test_init_models_keep_attributes_set_after_construction():
+    model = NHITS(h=12, input_size=24, max_steps=1)
+    model.alias = "renamed"
+    next(model.parameters()).requires_grad_(False)
+    nf = NeuralForecast(models=[model], freq="M")
+    nf._reset_models()
+    assert nf.models[0].alias == "renamed"
+    assert [p.requires_grad for p in nf.models[0].parameters()] == [
+        p.requires_grad for p in model.parameters()
+    ]
+
+
 @pytest.fixture
 def setup_models_for_insample():
     h = 12
