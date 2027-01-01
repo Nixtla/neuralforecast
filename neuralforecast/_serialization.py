@@ -653,7 +653,11 @@ def _as_polars_series(value, path, tensors=None):
         )
     if base in ("Datetime", "Date"):
         tz = getattr(value.dtype, "time_zone", None)
-        values = value.dt.replace_time_zone(None).to_numpy() if tz else value.to_numpy()
+        values = (
+            value.dt.convert_time_zone("UTC").dt.replace_time_zone(None).to_numpy()
+            if tz
+            else value.to_numpy()
+        )
         return _encode_datetime64(
             values, kind="polars", tz=tz, tensors=tensors, path=path
         )

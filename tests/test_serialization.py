@@ -270,6 +270,34 @@ def test_timezone_aware_datetimes_roundtrip(tz):
     assert roundtrip(frame).equals(frame)
 
 
+@pytest.mark.parametrize(
+    "tz", [None, "UTC", "America/New_York", "Asia/Tokyo", "Europe/Berlin"]
+)
+@pytest.mark.parametrize("time_unit", ["ms", "us", "ns"])
+def test_polars_timezone_aware_datetimes_roundtrip(tz, time_unit):
+    stamps = pd.to_datetime(["2020-01-01", "2020-06-01"])
+    series = polars.Series(
+        "ds", stamps.to_numpy().astype(f"datetime64[{time_unit}]")
+    )
+    if tz:
+        series = series.dt.replace_time_zone(tz)
+    frame = polars.DataFrame(
+        {
+            "unique_id": ["a", "b"],
+            "ds": series,
+            "NHITS": polars.Series([1.0, 2.0], dtype=polars.Float32),
+        }
+    )
+
+    decoded_series = roundtrip(series)
+    assert decoded_series.dtype == series.dtype
+    assert decoded_series.equals(series)
+
+    decoded_frame = roundtrip(frame)
+    assert decoded_frame.schema == frame.schema
+    assert decoded_frame.equals(frame)
+
+
 def test_scaler_types_are_identified_exactly():
     """robust and robust-iqr share a class and differ only by a constructor arg."""
     from neuralforecast._serialization import _scaler_type_name
