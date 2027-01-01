@@ -13,10 +13,32 @@ def _divide_no_nan(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     """
     Auxiliary function to handle divide by 0
     """
-    div = a / b
-    div[div != div] = 0.0
-    div[div == float("inf")] = 0.0
-    return div
+    with np.errstate(divide="ignore", invalid="ignore"):
+        div = np.asarray(a, dtype=np.result_type(a, b, float)) / np.asarray(
+            b, dtype=np.result_type(a, b, float)
+        )
+    return np.where(np.isfinite(div), div, 0.0)
+
+
+def _nanaverage(
+    a: np.ndarray,
+    weights: np.ndarray,
+    axis: Optional[Union[int, tuple[int, ...]]] = None,
+) -> Union[float, np.ndarray]:
+    valid = ~np.isnan(a)
+    if valid.all():
+        return np.average(a, weights=weights, axis=axis)
+    safe_weights = np.where(valid, weights, 0.0)
+    safe_a = np.where(valid, a, 0.0)
+    num = np.sum(safe_a * safe_weights, axis=axis)
+    den = np.sum(safe_weights, axis=axis)
+    res = np.divide(
+        num,
+        den,
+        out=np.full_like(den, np.nan, dtype=np.result_type(num, den, float)),
+        where=den != 0,
+    )
+    return res.item() if axis is None else res
 
 
 def _metric_protections(
@@ -60,9 +82,7 @@ def mae(
 
     delta_y = np.abs(y - y_hat)
     if weights is not None:
-        mae = np.average(
-            delta_y[~np.isnan(delta_y)], weights=weights[~np.isnan(delta_y)], axis=axis
-        )
+        mae = _nanaverage(delta_y, weights=weights, axis=axis)
     else:
         mae = np.nanmean(delta_y, axis=axis)
 
@@ -100,9 +120,7 @@ def mse(
 
     delta_y = np.square(y - y_hat)
     if weights is not None:
-        mse = np.average(
-            delta_y[~np.isnan(delta_y)], weights=weights[~np.isnan(delta_y)], axis=axis
-        )
+        mse = _nanaverage(delta_y, weights=weights, axis=axis)
     else:
         mse = np.nanmean(delta_y, axis=axis)
 
@@ -356,9 +374,7 @@ def quantile_loss(
     loss = np.maximum(q * delta_y, (q - 1) * delta_y)
 
     if weights is not None:
-        quantile_loss = np.average(
-            loss[~np.isnan(loss)], weights=weights[~np.isnan(loss)], axis=axis
-        )
+        quantile_loss = _nanaverage(loss, weights=weights, axis=axis)
     else:
         quantile_loss = np.nanmean(loss, axis=axis)
 
