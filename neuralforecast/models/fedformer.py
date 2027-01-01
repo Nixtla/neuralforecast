@@ -278,7 +278,7 @@ class FourierBlock(nn.Module):
         # Perform Fourier neural operations
         out_ft = torch.zeros(B, H, E, L // 2 + 1, device=x.device, dtype=torch.cfloat)
         for wi, i in enumerate(self.index):
-            out_ft[:, :, :, wi] = self.compl_mul1d(
+            out_ft[:, :, :, i] = self.compl_mul1d(
                 x_ft[:, :, :, i], self.weights1[:, :, :, wi]
             )
         # Return to time domain
@@ -584,14 +584,14 @@ class FEDformer(BaseModel):
         decoder_self_att = FourierBlock(
             in_channels=hidden_size,
             out_channels=hidden_size,
-            seq_len=input_size // 2 + self.h,
+            seq_len=self.label_len + self.h,
             modes=modes,
             mode_select_method=mode_select,
         )
         decoder_cross_att = FourierCrossAttention(
             in_channels=hidden_size,
             out_channels=hidden_size,
-            seq_len_q=input_size // 2 + self.h,
+            seq_len_q=self.label_len + self.h,
             seq_len_kv=input_size,
             modes=modes,
             mode_select_method=mode_select,

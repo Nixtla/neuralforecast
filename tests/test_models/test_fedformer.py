@@ -1,8 +1,57 @@
+import torch
+
 from neuralforecast.auto import AutoFEDformer, FEDformer, RayOptions
 from neuralforecast.common._base_auto import MockTrial
 from neuralforecast.common._model_checks import check_model
+from neuralforecast.models.fedformer import FourierBlock
 
 from .test_helpers import check_args
+
+
+def test_fourier_block_preserves_frequency_bins():
+    block = FourierBlock(
+        in_channels=16,
+        out_channels=16,
+        seq_len=16,
+        modes=2,
+        mode_select_method="low",
+    )
+    block.index = [3, 7]
+    with torch.no_grad():
+        block.weights1.fill_(1.0 + 0.0j)
+
+    t = torch.arange(16, dtype=torch.float32)
+    q = torch.zeros(1, 16, 8, 2)
+    q[0, :, :, :] = torch.cos(2.0 * torch.pi * 3.0 * t / 16.0).view(16, 1, 1)
+
+    out, _ = block(q, q, q, None)
+    spec = torch.fft.rfft(out, dim=-1).abs().mean(dim=(0, 1, 2))
+    assert spec[3] > 0
+    other_bins = torch.cat([spec[:3], spec[4:]])
+    torch.testing.assert_close(other_bins, torch.zeros_like(other_bins))
+
+
+def test_fedformer_decoder_input_size_multiplier_below_half():
+    model = FEDformer(
+        h=1,
+        input_size=10,
+        hidden_size=16,
+        conv_hidden_size=16,
+        n_head=8,
+        modes=32,
+        decoder_input_size_multiplier=0.1,
+        max_steps=1,
+    )
+    batch = {
+        "insample_y": torch.randn(2, 10, 1),
+        "outsample_y": torch.randn(2, 1, 1),
+        "futr_exog": torch.empty(2, 11, 0),
+        "hist_exog": torch.empty(2, 10, 0),
+        "stat_exog": torch.empty(2, 0),
+    }
+    out = model(batch)
+    assert out.shape == (2, 1, 1)
+    assert torch.isfinite(out).all()
 
 
 def test_fedformer(suppress_warnings):
