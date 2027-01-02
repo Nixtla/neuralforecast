@@ -1742,14 +1742,12 @@ class BaseISQF(Distribution):
 
         r = torch.minimum(torch.maximum(alpha_tilde_expand, sk_x), sk_x_plus)
 
-        coeff1 = (
-            -2 / 3 * sk_x_plus**3
-            + sk_x * sk_x_plus**2
-            + sk_x_plus**2
-            - (1 / 3) * sk_x**3
-            - 2 * sk_x * sk_x_plus
-            - r**2
-            + 2 * sk_x * r
+        # Written in terms of the piece width. Expanded in powers of sk_x and divided
+        # by the width, the terms cancel out and lose their precision in float32
+        # when the piece is narrow.
+        offset = r - sk_x
+        coeff1 = delta_sk_x * (1 - sk_x - 2 / 3 * delta_sk_x) - offset * torch.clamp(
+            offset / delta_sk_x, max=1.0
         )
 
         coeff2 = (
@@ -1762,7 +1760,7 @@ class BaseISQF(Distribution):
         result = (
             (qk_x_plus**2 - qk_x**2) * (z_expand - qk_y)
             + 2 * (qk_x_plus - alpha_tilde) * (qk_y - z_expand)
-            + torch.sum((delta_sk_y / delta_sk_x) * coeff1, dim=-1)
+            + torch.sum(delta_sk_y * coeff1, dim=-1)
             + torch.sum(delta_sk_y * coeff2, dim=-1)
         )
 

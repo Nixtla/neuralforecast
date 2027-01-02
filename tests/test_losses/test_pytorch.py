@@ -772,3 +772,23 @@ def test_isqf_matches_numerical_reference(num_pieces, qk_y):
 
     torch.testing.assert_close(distr.crps(z), crps, atol=1e-4, rtol=0)
     torch.testing.assert_close(distr.cdf(z), cdf, atol=1e-4, rtol=0)
+
+
+def test_isqf_crps_is_accurate_in_float32():
+    # Narrow pieces at a large target scale. The CRPS lost its precision there and
+    # could become negative, so the model trained on rounding errors.
+    generator = torch.Generator().manual_seed(0)
+    n, num_qk, num_pieces = 1_000, 5, 5
+    knots, heights = 5 * torch.randn(
+        2, n, num_qk - 1, num_pieces, generator=generator
+    )
+    beta_l, beta_r, u = torch.rand(3, n, generator=generator)
+    qk_y = 1_000 * (torch.rand(n, num_qk, generator=generator) + 0.01).cumsum(-1)
+    qk_x = torch.tensor([0.05, 0.1, 0.5, 0.9, 0.95]).expand(n, -1)
+    z = qk_y[:, 0] + u * (qk_y[:, -1] - qk_y[:, 0])
+    args = (knots, heights, beta_l + 0.1, beta_r + 0.1, qk_y, qk_x)
+
+    crps = BaseISQF(*args).crps(z)
+    expected = BaseISQF(*(arg.double() for arg in args)).crps(z.double())
+    assert (crps > 0).all()
+    torch.testing.assert_close(crps.double(), expected, atol=1e-2, rtol=0)
