@@ -1619,7 +1619,10 @@ class BaseISQF(Distribution):
                 mask_sum_s0, torch.logical_not(mask_sum_s0_minus)
             )
             # Compute (sk_x[s_0+1]-sk_x[s_0])/(sk_y[s_0+1]-sk_y[s_0])
-            frac_s0 = torch.sum((mask_s0_only * delta_sk_x) / delta_sk_y, dim=-1)
+            # Pieces without height are handled below, so divide them by 1 to
+            # keep their value and gradient finite.
+            safe_delta_sk_y = torch.where(delta_sk_y > 0, delta_sk_y, 1.0)
+            frac_s0 = torch.sum((mask_s0_only * delta_sk_x) / safe_delta_sk_y, dim=-1)
 
             # Compute sk_x_{s_0}
             sk_x_s0 = torch.sum(mask_s0_only * sk_x, dim=-1)
@@ -1629,11 +1632,19 @@ class BaseISQF(Distribution):
 
         else:
             # num_pieces=1, ISQF reduces to IQF
-            alpha_tilde = qk_x + (z_expand - qk_y) / (qk_y_plus - qk_y) * (
+            delta_qk_y = qk_y_plus - qk_y
+            safe_delta_qk_y = torch.where(delta_qk_y > 0, delta_qk_y, 1.0)
+            alpha_tilde = qk_x + (z_expand - qk_y) / safe_delta_qk_y * (
                 qk_x_plus - qk_x
             )
 
         alpha_tilde = torch.minimum(torch.maximum(alpha_tilde, qk_x), qk_x_plus)
+
+        # Two quantile knots can round to the same value (float32 at a large
+        # target scale). The CDF jumps there: the level is qk_x up to the knot
+        # and qk_x_plus above it.
+        jump = torch.where(z_expand > qk_y, qk_x_plus, qk_x)
+        alpha_tilde = torch.where(qk_y_plus > qk_y, alpha_tilde, jump)
 
         return alpha_tilde
 
@@ -1731,14 +1742,12 @@ class BaseISQF(Distribution):
 
         r = torch.minimum(torch.maximum(alpha_tilde_expand, sk_x), sk_x_plus)
 
-        coeff1 = (
-            -2 / 3 * sk_x_plus**3
-            + sk_x * sk_x_plus**2
-            + sk_x_plus**2
-            - (1 / 3) * sk_x**3
-            - 2 * sk_x * sk_x_plus
-            - r**2
-            + 2 * sk_x * r
+        # Written in terms of the piece width. Expanded in powers of sk_x and divided
+        # by the width, the terms cancel out and lose their precision in float32
+        # when the piece is narrow.
+        offset = r - sk_x
+        coeff1 = delta_sk_x * (1 - sk_x - 2 / 3 * delta_sk_x) - offset * torch.clamp(
+            offset / delta_sk_x, max=1.0
         )
 
         coeff2 = (
@@ -1751,7 +1760,7 @@ class BaseISQF(Distribution):
         result = (
             (qk_x_plus**2 - qk_x**2) * (z_expand - qk_y)
             + 2 * (qk_x_plus - alpha_tilde) * (qk_y - z_expand)
-            + torch.sum((delta_sk_y / delta_sk_x) * coeff1, dim=-1)
+            + torch.sum(delta_sk_y * coeff1, dim=-1)
             + torch.sum(delta_sk_y * coeff2, dim=-1)
         )
 
