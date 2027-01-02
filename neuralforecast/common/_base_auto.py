@@ -62,7 +62,10 @@ class OptunaOptions:
         create_study_kwargs (dict, optional): Additional keyword arguments
             forwarded to `optuna.create_study`. Keys that overlap with arguments
             already passed by `BaseAuto` (`sampler`, `direction`) take precedence
-            over the defaults.
+            over the defaults. Pass a `pruner` here to stop unpromising trials
+            early, based on the validation loss reported every `val_check_steps`.
+            No trial is pruned by default. Pruned trials don't have the `METRICS`
+            user attribute. Pruning isn't available with `distributed_config`.
             See https://optuna.readthedocs.io/en/stable/reference/generated/optuna.create_study.html.
     """
 
@@ -86,6 +89,31 @@ def _warn_unused_options(backend, ray_options, optuna_options):
             f"{set_fields} on `{unused_name}` are ignored when "
             f"`backend={backend!r}`.",
         )
+
+
+class _OptunaPruningCallback(pl.Callback):
+    """Report the validation loss to an optuna trial and stop it when pruned."""
+
+    def __init__(self, trial):
+        super().__init__()
+        self.trial = trial
+
+    def __deepcopy__(self, memo):
+        # Lightning deepcopies the model's hyperparameters, callbacks included.
+        # Copying the trial would copy the whole study with it.
+        return self
+
+    def on_validation_end(self, trainer, pl_module):
+        if trainer.sanity_checking:
+            return
+        import optuna
+
+        step = trainer.global_step
+        self.trial.report(float(trainer.callback_metrics["ptl/val_loss"]), step=step)
+        # With several devices every process runs its own study, so they all have to
+        # follow the same decision or the remaining ones would wait forever.
+        if trainer.strategy.broadcast(self.trial.should_prune()):
+            raise optuna.TrialPruned(f"Trial was pruned at step {step}.")
 
 
 class MockTrial:
@@ -133,6 +161,8 @@ class BaseAuto(pl.LightningModule):
             are injected automatically and must not be set in `config`.
         search_alg (ray.tune.search variant or optuna.sampler): For ray see https://docs.ray.io/en/latest/tune/api_docs/suggestion.html
             For optuna see https://optuna.readthedocs.io/en/stable/reference/samplers/index.html.
+            Without an optuna sampler, `TPESampler(seed=1)` is used so that the search is
+            reproducible. The seed is left out when a `storage` is set in `optuna_options`.
         num_samples (int): Number of hyperparameter optimization steps/samples.
         time_budget (int, optional): Time budget in seconds for the hyperparameter search.
         refit_with_val (bool): Refit of best model should preserve val_size.
@@ -550,6 +580,11 @@ class BaseAuto(pl.LightningModule):
         def objective(trial):
             user_cfg = config(trial)
             cfg = deepcopy(user_cfg)
+            if distributed_config is None:
+                callbacks = cfg.get("callbacks") or []
+                if isinstance(callbacks, pl.Callback):
+                    callbacks = [callbacks]
+                cfg["callbacks"] = [*callbacks, _OptunaPruningCallback(trial)]
             model = self._fit_model(
                 cls_model=cls_model,
                 config=cfg,
@@ -575,10 +610,15 @@ class BaseAuto(pl.LightningModule):
             )
             return trial.user_attrs["METRICS"]["loss"]
 
+        create_study_kwargs = self.optuna_options.create_study_kwargs or {}
         if isinstance(search_alg, optuna.samplers.BaseSampler):
             sampler = search_alg
-        else:
+        elif create_study_kwargs.get("storage") is not None:
+            # Workers sharing a study, or a run resuming one, would repeat the same
+            # trials if they all started from the same seed.
             sampler = None
+        else:
+            sampler = optuna.samplers.TPESampler(seed=1)
 
         create_kwargs = {"sampler": sampler, "direction": "minimize"}
         if self.optuna_options.create_study_kwargs is not None:
@@ -591,6 +631,14 @@ class BaseAuto(pl.LightningModule):
                     f"{overridden}; user-supplied values take precedence.",
                 )
             create_kwargs.update(self.optuna_options.create_study_kwargs)
+        # optuna falls back to `MedianPruner`, so pruning has to be disabled explicitly.
+        pruner = create_kwargs.setdefault("pruner", optuna.pruners.NopPruner())
+        if distributed_config is not None and not isinstance(
+            pruner, optuna.pruners.NopPruner
+        ):
+            warnings.warn(
+                "The optuna `pruner` is ignored when `distributed_config` is provided."
+            )
         study = optuna.create_study(**create_kwargs)
         optimize_kwargs = {
             "n_trials": num_samples,

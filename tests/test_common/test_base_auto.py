@@ -1,16 +1,24 @@
 import logging
 import os
 import warnings
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
 import optuna
 import pandas as pd
 import pytest
+import pytorch_lightning as pl
+import torch
 from ray import tune
 
 from neuralforecast.auto import AutoMLP
-from neuralforecast.common._base_auto import BaseAuto, OptunaOptions, RayOptions
+from neuralforecast.common._base_auto import (
+    BaseAuto,
+    OptunaOptions,
+    RayOptions,
+    _OptunaPruningCallback,
+)
 from neuralforecast.losses.pytorch import MAE, MSE
 from neuralforecast.models.mlp import MLP
 from neuralforecast.tsdataset import TimeSeriesDataset
@@ -617,6 +625,152 @@ def test_optuna_time_budget(setup_module):
     assert isinstance(auto.results, optuna.Study)
     y_hat = auto.predict(dataset=dataset)
     assert y_hat.shape[0] > 0
+
+
+class PruneSecondTrial(optuna.pruners.BasePruner):
+    def prune(self, study, trial):
+        return trial.number == 1
+
+
+def _optuna_auto(config=config_f, **kwargs):
+    return BaseAuto(
+        h=12,
+        loss=MAE(),
+        valid_loss=MSE(),
+        cls_model=MLP,
+        config=config,
+        backend="optuna",
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize("as_list", [True, False])
+def test_optuna_pruner_stops_trials(setup_module, as_list):
+    # https://github.com/Nixtla/neuralforecast/issues/1677
+    # The objective never reported intermediate values, so pruners did nothing.
+    dataset, _, _ = setup_module
+    steps = []
+
+    class RecordSteps(pl.Callback):
+        def on_train_batch_end(self, trainer, *args):
+            steps.append(trainer.global_step)
+
+    def config(trial):
+        # the callbacks set by the user must be kept
+        callback = RecordSteps()
+        return {**config_f(trial), "callbacks": [callback] if as_list else callback}
+
+    auto = _optuna_auto(
+        config=config,
+        num_samples=3,
+        optuna_options=OptunaOptions(
+            create_study_kwargs={"pruner": PruneSecondTrial()}
+        ),
+    )
+    auto.fit(dataset=dataset)
+    trials = auto.results.trials
+    COMPLETE, PRUNED = optuna.trial.TrialState.COMPLETE, optuna.trial.TrialState.PRUNED
+    assert [t.state for t in trials] == [COMPLETE, PRUNED, COMPLETE]
+    assert [list(t.intermediate_values) for t in trials] == [[5, 10], [5], [5, 10]]
+    # three trials plus the final fit with the best configuration
+    full = list(range(1, 11))
+    assert steps == full + full[:5] + full + full
+    assert trials[0].intermediate_values[10] == trials[0].value
+    assert auto.results.best_trial.state == COMPLETE
+    assert auto.predict(dataset=dataset).shape[0] > 0
+
+
+def test_optuna_does_not_prune_by_default(setup_module):
+    # optuna uses `MedianPruner` when it doesn't get a pruner.
+    dataset, _, _ = setup_module
+    auto = _optuna_auto(num_samples=1)
+    auto.fit(dataset=dataset)
+    assert isinstance(auto.results.pruner, optuna.pruners.NopPruner)
+
+
+def test_optuna_pruning_follows_first_process():
+    # Every process of a multi-device run has its own study. They must all stop
+    # when the first one does, whatever their own pruner says.
+    trial = optuna.create_study(pruner=optuna.pruners.NopPruner()).ask()
+    callback = _OptunaPruningCallback(trial)
+    trainer = SimpleNamespace(
+        sanity_checking=True,
+        global_step=5,
+        callback_metrics={"ptl/val_loss": torch.tensor(1.0)},
+        strategy=SimpleNamespace(broadcast=lambda should_prune: True),
+    )
+    callback.on_validation_end(trainer, None)
+    assert not trial.study.trials[0].intermediate_values
+
+    trainer.sanity_checking = False
+    with pytest.raises(optuna.TrialPruned, match="step 5"):
+        callback.on_validation_end(trainer, None)
+    assert trial.study.trials[0].intermediate_values == {5: 1.0}
+
+
+def test_optuna_pruner_warns_with_distributed_config(setup_module):
+    dataset, _, _ = setup_module
+    auto = _optuna_auto(
+        num_samples=1,
+        optuna_options=OptunaOptions(
+            create_study_kwargs={"pruner": PruneSecondTrial()}
+        ),
+    )
+    fitted = SimpleNamespace(metrics={"ptl/val_loss": 1.0, "train_loss": 1.0})
+    for name in ("futr_exog_list", "hist_exog_list", "stat_exog_list"):
+        setattr(fitted, name, [])
+    with patch.object(auto, "_fit_model", return_value=fitted) as fit_model:
+        with pytest.warns(UserWarning, match="`pruner` is ignored"):
+            auto.fit(dataset=dataset, distributed_config=object())
+    # the trial can't be sent to other machines
+    assert "callbacks" not in fit_model.call_args_list[0].kwargs["config"]
+
+
+def test_optuna_default_search_is_reproducible(setup_module):
+    dataset, _, _ = setup_module
+
+    def config(trial):
+        return {
+            **config_f(trial),
+            "learning_rate": trial.suggest_float("learning_rate", 1e-4, 1e-2),
+            "max_steps": 1,
+        }
+
+    params = []
+    for _ in range(2):
+        auto = _optuna_auto(config=config, num_samples=2)
+        auto.fit(dataset=dataset)
+        params.append([t.params for t in auto.results.trials])
+    assert params[0] == params[1]
+    assert params[0][0] != params[0][1]
+
+
+def test_optuna_default_search_does_not_repeat_trials_in_storage(
+    setup_module, tmp_path
+):
+    dataset, _, _ = setup_module
+
+    def config(trial):
+        return {
+            **config_f(trial),
+            "learning_rate": trial.suggest_float("learning_rate", 1e-4, 1e-2),
+            "max_steps": 1,
+        }
+
+    create_study_kwargs = {
+        "study_name": "nf_resume",
+        "storage": f"sqlite:///{tmp_path / 'study.db'}",
+        "load_if_exists": True,
+    }
+    for _ in range(2):
+        auto = _optuna_auto(
+            config=config,
+            num_samples=1,
+            optuna_options=OptunaOptions(create_study_kwargs=create_study_kwargs),
+        )
+        auto.fit(dataset=dataset)
+    first, second = (t.params["learning_rate"] for t in auto.results.trials)
+    assert first != second
 
 
 def _translated_distributions(space):
